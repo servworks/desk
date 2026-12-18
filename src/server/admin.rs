@@ -1,0 +1,259 @@
+use std::{collections::BTreeMap, path::PathBuf};
+
+use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use clap::Subcommand;
+use oath::token::TokenAlg;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{
+    auth::{DeskClaims, ProjectPerm},
+    config::ServerConfig,
+    db::{connect_sqlite, models::TokenRecord},
+    domain::workflow::{DEFAULT_WORKFLOW_STATES, normalize_project_key},
+    server::state::{AppState, now_iso},
+    storage::run_sqlite_backup,
+};
+
+#[derive(Debug, Subcommand)]
+pub enum AdminCommand {
+    /// Manage signing keys and PQ JWT tokens
+    #[command(subcommand)]
+    Token(AdminTokenCommand),
+    /// Manage projects directly against SQLite
+    #[command(subcommand)]
+    Project(AdminProjectCommand),
+    /// Trigger an encrypted S3 backup snapshot
+    Backup,
+    /// Run SQLite migrations and verify database health
+    Migrate,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AdminTokenCommand {
+    /// Generate a fresh HS512 (64-byte) or ML-DSA-65 (32-byte seed) key file
+    Keygen {
+        #[arg(long, default_value = "hs512")]
+        alg: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Mint a scoped Servworks PQ JWT token
+    Create {
+        #[arg(long)]
+        sub: String,
+        #[arg(long, default_value = "admin-cli")]
+        name: String,
+        #[arg(long)]
+        admin: bool,
+        #[arg(long)]
+        project: Vec<String>,
+        #[arg(long)]
+        ttl: Option<String>,
+        #[arg(long)]
+        alg: Option<String>,
+    },
+    /// List registered tokens in SQLite
+    List,
+    /// Revoke a token by JTI
+    Revoke { jti: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AdminProjectCommand {
+    /// Create a project directly in SQLite
+    Create {
+        key: String,
+        name: String,
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// List projects
+    List,
+}
+
+pub async fn run_admin(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> {
+    if let AdminCommand::Token(AdminTokenCommand::Keygen { ref alg, ref out }) = cmd {
+        let len = match alg.to_ascii_lowercase().as_str() {
+            "hs512" => 64,
+            "mldsa65" | "ml-dsa-65" => 32,
+            other => bail!("unsupported keygen alg {other:?} (expected hs512 or mldsa65)"),
+        };
+        let mut raw = vec![0u8; len];
+        rand::fill(&mut raw[..]);
+        let encoded = URL_SAFE_NO_PAD.encode(&raw);
+        if let Some(path) = out {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, format!("{encoded}\n"))
+                .with_context(|| format!("writing key file {}", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+            eprintln!("Wrote {alg} key to {}", path.display());
+        } else {
+            println!("{encoded}");
+        }
+        return Ok(());
+    }
+
+    let cfg_path = config_path
+        .ok_or_else(|| anyhow::anyhow!("--config / -f is required for this admin command"))?;
+    let cfg = ServerConfig::load_from_path(&cfg_path)?;
+    let pool = connect_sqlite(&cfg.database).await?;
+
+    match cmd {
+        AdminCommand::Migrate => {
+            println!("SQLite migrations applied successfully.");
+            Ok(())
+        }
+        AdminCommand::Backup => {
+            let backup = cfg
+                .backup
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("[backup.s3] is not configured"))?;
+            let key = run_sqlite_backup(&pool, backup).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "backup_key": key }))?
+            );
+            Ok(())
+        }
+        AdminCommand::Token(AdminTokenCommand::Create {
+            sub,
+            name,
+            admin,
+            project,
+            ttl,
+            alg,
+        }) => {
+            let state = AppState::from_config(cfg, pool).await?;
+            let ttl_secs = ttl
+                .as_deref()
+                .map(humantime::parse_duration)
+                .transpose()
+                .context("parsing --ttl")?
+                .map(|d| d.as_secs());
+            let parsed_alg = alg.as_deref().map(str::parse::<TokenAlg>).transpose()?;
+            let mut projects = BTreeMap::new();
+            if project.is_empty() {
+                projects.insert(
+                    "*".into(),
+                    if admin {
+                        ProjectPerm::full()
+                    } else {
+                        ProjectPerm::member()
+                    },
+                );
+            } else {
+                for p in project {
+                    projects.insert(p, ProjectPerm::member());
+                }
+            }
+            let desk_claims = DeskClaims {
+                create_project: admin,
+                projects,
+            };
+            let (jwt, claims) = state
+                .mint_token(&sub, &name, admin, desk_claims, ttl_secs, parsed_alg)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "token": jwt,
+                    "jti": claims.jti,
+                    "sub": claims.sub,
+                    "exp": claims.exp,
+                }))?
+            );
+            Ok(())
+        }
+        AdminCommand::Token(AdminTokenCommand::List) => {
+            let rows: Vec<TokenRecord> =
+                sqlx::query_as("SELECT * FROM tokens ORDER BY created_at DESC")
+                    .fetch_all(&pool)
+                    .await?;
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+            Ok(())
+        }
+        AdminCommand::Token(AdminTokenCommand::Revoke { jti }) => {
+            let now = oath::token::unix_now() as i64;
+            let affected = sqlx::query("UPDATE tokens SET revoked_at = ? WHERE jti = ?")
+                .bind(now)
+                .bind(&jti)
+                .execute(&pool)
+                .await?
+                .rows_affected();
+            if affected == 0 {
+                sqlx::query(
+                    "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at, revoked_at) VALUES (?, 'revoked', 'admin-revoke', 'UNKNOWN', '{}', ?, ?, ?)",
+                )
+                .bind(&jti)
+                .bind(now)
+                .bind(now + 30 * 86_400)
+                .bind(now)
+                .execute(&pool)
+                .await?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "revoked": jti }))?
+            );
+            Ok(())
+        }
+        AdminCommand::Token(AdminTokenCommand::Keygen { .. }) => unreachable!(),
+        AdminCommand::Project(AdminProjectCommand::Create { key, name, repo }) => {
+            let norm = normalize_project_key(&key)?;
+            let id = Uuid::now_v7().to_string();
+            let now = now_iso();
+            let mut tx = pool.begin().await?;
+            sqlx::query(
+                "INSERT INTO projects (id, key, name, description, icon, color, visibility, next_issue_number, repo_binding, created_at, updated_at) VALUES (?, ?, ?, '', 'folder', '#6366f1', 'internal', 1, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(&norm)
+            .bind(name.trim())
+            .bind(&repo)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            for seed in DEFAULT_WORKFLOW_STATES {
+                sqlx::query(
+                    "INSERT INTO workflow_states (id, project_id, name, slug, category, color, position, is_default) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(Uuid::now_v7().to_string())
+                .bind(&id)
+                .bind(seed.name)
+                .bind(seed.slug)
+                .bind(seed.category)
+                .bind(seed.color)
+                .bind(seed.position)
+                .bind(if seed.is_default { 1 } else { 0 })
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "id": id, "key": norm, "name": name }))?
+            );
+            Ok(())
+        }
+        AdminCommand::Project(AdminProjectCommand::List) => {
+            let rows: Vec<crate::db::models::Project> =
+                sqlx::query_as("SELECT * FROM projects ORDER BY key ASC")
+                    .fetch_all(&pool)
+                    .await?;
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+            Ok(())
+        }
+    }
+}

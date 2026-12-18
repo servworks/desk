@@ -1,0 +1,67 @@
+# Example desk server configuration.
+listen = "127.0.0.1:8070"
+public-url = "https://desk.bresilla.com"
+allowed-hosts = ["desk.bresilla.com", "127.0.0.1", "localhost"]
+
+[database]
+# SQLite WAL database path or sqlite:// URL.
+url = "sqlite:///var/lib/desk/desk.db?mode=rwc"
+
+[storage]
+local-dir = "/var/lib/desk/attachments"
+max-attachment-bytes = 26214400
+
+# Optional S3 / silo attachment storage (overrides local-dir when configured).
+# [storage.s3]
+# endpoint = "https://silo.bresilla.com"
+# bucket = "desk-attachments"
+# prefix = "attachments"
+# access-key-file = "/run/credentials/desk.service/s3-access-key"
+# secret-key-file = "/run/credentials/desk.service/s3-secret-key"
+
+# Optional scheduled encrypted S3 backups.
+# [backup]
+# interval = "6h"
+# [backup.s3]
+# endpoint = "https://silo.bresilla.com"
+# bucket = "desk-backups"
+# prefix = "desk"
+# access-key-file = "/run/credentials/desk.service/s3-access-key"
+# secret-key-file = "/run/credentials/desk.service/s3-secret-key"
+# encryption-key-file = "/run/credentials/desk.service/backup-key"
+# retention-count = 14
+
+[auth.token]
+default-alg = "HS512"
+hs512-secret-file = "/run/credentials/desk.service/hs512-secret"
+# mldsa65-secret-file = "/run/credentials/desk.service/mldsa65-secret"
+# jwks-url = "https://gate.bresilla.com/.well-known/servworks-pq-jwks.json"
+# revocations-url = "https://gate.bresilla.com/api/v1/internal/revocations"
+# revocation-webhook-secret-file = "/run/credentials/desk.service/revocation-webhook-secret"
+issuer = "https://desk.bresilla.com/"
+audience = "desk"
+default-ttl = "30d"
+
+[auth.proxy]
+trusted-proxies = ["127.0.0.1/32", "::1/128"]
+header = "X-Forwarded-Preferred-Username"
+groups-header = "X-Forwarded-Groups"
+admin-group = "desk_admin"
+
+# Optional inbound webhook secrets for veco/git and cast.
+# [webhooks]
+# git-secret-file = "/run/credentials/desk.service/git-webhook-secret"
+# cast-secret-file = "/run/credentials/desk.service/cast-webhook-secret"
+
+# Optional outbound sibling integrations (all disabled when omitted).
+# [integrations.veco]
+# url = "https://veco.bresilla.com"
+# token-file = "/run/credentials/desk.service/veco-token"
+#
+# [integrations.cast]
+# url = "https://cast.bresilla.com"
+# token-file = "/run/credentials/desk.service/cast-token"
+#
+# [integrations.bank]
+# url = "https://bank.bresilla.com"
+# token-file = "/run/credentials/desk.service/bank-token"

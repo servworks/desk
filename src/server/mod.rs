@@ -1,0 +1,437 @@
+pub mod admin;
+pub mod auth_api;
+pub mod integrations;
+pub mod planning;
+pub mod projects;
+pub mod schema;
+pub mod state;
+pub mod tickets;
+
+use std::{
+    collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::atomic::Ordering, time::Duration,
+};
+
+use anyhow::{Context, Result};
+use axum::{
+    Json, Router,
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, patch, post},
+};
+use oath::{
+    observability::{ReadyzResponse, is_direct_loopback},
+    revocation::{RevocationPollerConfig, spawn_revocation_poller},
+    tls::{install_pq_crypto_provider, load_tls_acceptor},
+};
+use tokio::net::TcpListener;
+use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
+
+use crate::{
+    config::ServerConfig,
+    db::{connect_sqlite, health_check},
+    error::ApiError,
+    server::state::AppState,
+    storage::{local_storage_healthy, run_sqlite_backup},
+};
+
+pub fn build_router(state: AppState) -> Router {
+    let api = Router::new()
+        // Schema & auth
+        .route("/schema", get(schema::get_schema))
+        .route("/auth/whoami", get(auth_api::whoami))
+        .route("/auth/cli-login", get(auth_api::cli_login))
+        .route("/auth/cli-exchange", post(auth_api::cli_exchange))
+        .route(
+            "/auth/ssh-keys",
+            get(auth_api::list_ssh_keys).post(auth_api::add_ssh_key),
+        )
+        .route("/auth/ssh-keys/{id}", delete(auth_api::delete_ssh_key))
+        .route("/auth/ssh/challenge", post(auth_api::ssh_challenge))
+        .route("/auth/ssh/verify", post(auth_api::ssh_verify))
+        .route(
+            "/internal/revocations",
+            post(auth_api::receive_revocation_webhook),
+        )
+        // Projects & configuration
+        .route(
+            "/projects",
+            get(projects::list_projects).post(projects::create_project),
+        )
+        .route(
+            "/projects/{key}",
+            get(projects::get_project)
+                .patch(projects::update_project)
+                .delete(projects::delete_project),
+        )
+        .route(
+            "/projects/{key}/states",
+            get(projects::list_states).post(projects::create_state),
+        )
+        .route(
+            "/projects/{key}/states/{id}",
+            patch(projects::update_state).delete(projects::delete_state),
+        )
+        .route(
+            "/projects/{key}/labels",
+            get(projects::list_labels).post(projects::create_label),
+        )
+        .route(
+            "/projects/{key}/labels/{id}",
+            delete(projects::delete_label),
+        )
+        .route(
+            "/projects/{key}/fields",
+            get(projects::list_fields).post(projects::create_field),
+        )
+        .route(
+            "/projects/{key}/fields/{id}",
+            delete(projects::delete_field),
+        )
+        .route(
+            "/projects/{key}/templates",
+            get(projects::list_templates).post(projects::create_template),
+        )
+        .route(
+            "/projects/{key}/templates/{id}",
+            delete(projects::delete_template),
+        )
+        .route(
+            "/projects/{key}/automations",
+            get(projects::list_automations).post(projects::create_automation),
+        )
+        .route(
+            "/projects/{key}/automations/{id}",
+            delete(projects::delete_automation),
+        )
+        // Planning: cycles, milestones, triage
+        .route(
+            "/projects/{key}/cycles",
+            get(planning::list_cycles).post(planning::create_cycle),
+        )
+        .route("/projects/{key}/cycles/{id}", patch(planning::update_cycle))
+        .route(
+            "/projects/{key}/cycles/{id}/rollover",
+            post(planning::rollover_cycle),
+        )
+        .route(
+            "/projects/{key}/milestones",
+            get(planning::list_milestones).post(planning::create_milestone),
+        )
+        .route(
+            "/projects/{key}/milestones/{id}",
+            patch(planning::update_milestone).delete(planning::delete_milestone),
+        )
+        .route(
+            "/projects/{key}/milestones/{id}/changelog",
+            get(planning::milestone_changelog),
+        )
+        .route("/projects/{key}/triage", get(planning::list_triage))
+        // Tickets & subresources
+        .route(
+            "/tickets",
+            get(tickets::list_tickets).post(tickets::create_ticket),
+        )
+        .route("/tickets/bulk", post(tickets::bulk_update_tickets))
+        .route(
+            "/tickets/{key}",
+            get(tickets::get_ticket)
+                .patch(tickets::update_ticket)
+                .delete(tickets::delete_ticket),
+        )
+        .route("/tickets/{key}/move", post(tickets::move_ticket))
+        .route("/tickets/{key}/context", get(tickets::get_ticket_context))
+        .route(
+            "/tickets/{key}/triage/{action}",
+            post(planning::triage_action),
+        )
+        .route(
+            "/tickets/{key}/comments",
+            get(tickets::list_comments).post(tickets::create_comment),
+        )
+        .route(
+            "/tickets/{key}/comments/{id}",
+            delete(tickets::delete_comment),
+        )
+        .route(
+            "/tickets/{key}/comments/{id}/reactions",
+            post(tickets::toggle_reaction),
+        )
+        .route(
+            "/tickets/{key}/checklist",
+            get(tickets::list_checklist).post(tickets::create_checklist_item),
+        )
+        .route(
+            "/tickets/{key}/checklist/{id}",
+            patch(tickets::update_checklist_item).delete(tickets::delete_checklist_item),
+        )
+        .route(
+            "/tickets/{key}/links",
+            get(tickets::list_links).post(tickets::create_link),
+        )
+        .route("/tickets/{key}/links/{id}", delete(tickets::delete_link))
+        .route(
+            "/tickets/{key}/dev-links",
+            get(tickets::list_dev_links).post(tickets::create_dev_link),
+        )
+        .route(
+            "/tickets/{key}/dev-links/{id}",
+            delete(tickets::delete_dev_link),
+        )
+        .route(
+            "/tickets/{key}/attachments",
+            get(tickets::list_attachments).post(tickets::upload_attachment),
+        )
+        .route(
+            "/tickets/{key}/attachments/{id}",
+            get(tickets::download_attachment).delete(tickets::delete_attachment),
+        )
+        .route(
+            "/tickets/{key}/worklogs",
+            get(tickets::list_worklogs).post(tickets::create_worklog),
+        )
+        .route("/tickets/{key}/activity", get(tickets::list_activity))
+        // Views, inbox, SSE
+        .route(
+            "/views",
+            get(projects::list_views).post(projects::create_view),
+        )
+        .route("/views/{id}", delete(projects::delete_view))
+        .route("/inbox", get(planning::list_inbox))
+        .route("/inbox/read-all", post(planning::mark_inbox_read_all))
+        .route("/inbox/{id}/read", post(planning::mark_inbox_read))
+        .route("/events", get(planning::sse_events))
+        // Webhooks & sibling protocol seams
+        .route("/webhooks/git", post(integrations::webhook_git))
+        .route("/webhooks/cast", post(integrations::webhook_cast))
+        .route(
+            "/webhooks/outbound",
+            get(integrations::list_outbound_webhooks).post(integrations::create_outbound_webhook),
+        )
+        .route(
+            "/webhooks/outbound/{id}",
+            delete(integrations::delete_outbound_webhook),
+        )
+        .route(
+            "/integrations/veco/import-issue",
+            post(integrations::import_veco_issue),
+        )
+        .route(
+            "/integrations/bank/versions",
+            get(integrations::bank_versions),
+        );
+
+    let body_limit = state
+        .config
+        .storage
+        .max_attachment_bytes
+        .saturating_add(1024 * 1024);
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics_handler))
+        .route(
+            "/.well-known/halo-plugin.json",
+            get(schema::halo_plugin_discovery),
+        )
+        .nest("/api/v1", api)
+        .layer(middleware::from_fn_with_state(state.clone(), request_guard))
+        .layer(RequestBodyLimitLayer::new(body_limit))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn request_guard(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    state
+        .metrics
+        .http_requests_total
+        .fetch_add(1, Ordering::Relaxed);
+    if !state.config.allowed_hosts.is_empty()
+        && let Some(host_hdr) = req.headers().get("host").and_then(|h| h.to_str().ok())
+    {
+        let host = host_hdr
+            .split(':')
+            .next()
+            .unwrap_or(host_hdr)
+            .to_ascii_lowercase();
+        let ok = state
+            .config
+            .allowed_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&host));
+        if !ok {
+            return Err(ApiError::BadRequest(format!(
+                "host {host:?} is not allowed"
+            )));
+        }
+    }
+    Ok(next.run(req).await)
+}
+
+async fn healthz() -> &'static str {
+    "ok\n"
+}
+
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    let mut checks = BTreeMap::new();
+    let db_ok = health_check(&state.pool).await.is_ok();
+    checks.insert("sqlite".into(), if db_ok { "ok" } else { "error" }.into());
+    let storage_ok = match &state.store {
+        crate::storage::AttachmentStore::Local { dir } => local_storage_healthy(dir),
+        crate::storage::AttachmentStore::S3 { .. } => true,
+    };
+    checks.insert(
+        "storage".into(),
+        if storage_ok { "ok" } else { "error" }.into(),
+    );
+    let (ready, body) = ReadyzResponse::new("desk", env!("CARGO_PKG_VERSION"), checks);
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(body))
+}
+
+async fn metrics_handler(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<String, ApiError> {
+    if !is_direct_loopback(Some(peer.ip()), &headers) {
+        let principal = state.authenticate(&headers, Some(peer)).await?;
+        principal.require_admin()?;
+    }
+    Ok(state.metrics.render_prometheus())
+}
+
+pub async fn run_serve(config_path: PathBuf, check_config: bool) -> Result<()> {
+    let cfg = ServerConfig::load_from_path(&config_path)?;
+    if check_config {
+        eprintln!("desk config {} is valid.", config_path.display());
+        return Ok(());
+    }
+    cfg.validate_runtime_files()?;
+    install_pq_crypto_provider();
+
+    let pool = connect_sqlite(&cfg.database).await?;
+    let state = AppState::from_config(cfg.clone(), pool).await?;
+
+    // Background JWKS refresh loop.
+    if let (Some(jwks), Some(tc)) = (state.jwks.clone(), cfg.auth.token.as_ref()) {
+        let interval = Duration::from_secs(tc.jwks_refresh_secs.max(30));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = jwks.refresh().await {
+                    tracing::warn!(%err, "PQ JWKS refresh failed");
+                }
+            }
+        });
+    }
+
+    // Background revocation feed poller.
+    if let Some(ref tc) = cfg.auth.token
+        && let Some(ref rev_url) = tc.revocations_url
+    {
+        let poller_cfg = RevocationPollerConfig::new(
+            rev_url.clone(),
+            None,
+            tc.revocations_bearer_token_file.clone(),
+            Duration::from_secs(60),
+        );
+        let pool_clone = state.pool.clone();
+        spawn_revocation_poller(poller_cfg, move |entries| {
+            let pool = pool_clone.clone();
+            async move {
+                let now = oath::token::unix_now() as i64;
+                for e in entries {
+                    let _ = sqlx::query(
+                        concat!(
+                            "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at, revoked_at) ",
+                            "VALUES (?, ?, 'revoked-feed', 'EXTERNAL', '{}', ?, ?, ?) ",
+                            "ON CONFLICT(jti) DO UPDATE SET revoked_at = excluded.revoked_at"
+                        ),
+                    )
+                    .bind(&e.jti)
+                    .bind(&e.subject)
+                    .bind(now)
+                    .bind(e.expires_at)
+                    .bind(e.revoked_at.unwrap_or(now))
+                    .execute(&pool)
+                    .await;
+                }
+                Ok(())
+            }
+        });
+    }
+
+    // Background encrypted SQLite backup scheduler.
+    if let Some(backup_cfg) = cfg.backup.clone() {
+        let pool_clone = state.pool.clone();
+        tokio::spawn(async move {
+            let mut ticker =
+                tokio::time::interval(backup_cfg.interval.max(Duration::from_secs(300)));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match run_sqlite_backup(&pool_clone, &backup_cfg).await {
+                    Ok(key) => tracing::info!(%key, "completed scheduled encrypted SQLite backup"),
+                    Err(err) => tracing::error!(%err, "scheduled SQLite backup failed"),
+                }
+            }
+        });
+    }
+
+    let addr = cfg.listen_addr()?;
+    let app = build_router(state);
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding {addr}"))?;
+    tracing::info!(%addr, "desk server listening");
+
+    if let Some(ref tls_cfg) = cfg.tls {
+        let acceptor = load_tls_acceptor(&tls_cfg.cert_file, &tls_cfg.key_file)?;
+        loop {
+            let (stream, peer) = listener.accept().await?;
+            let acceptor = acceptor.clone();
+            let svc = app.clone();
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let io = hyper_util::rt::TokioIo::new(tls_stream);
+                let hyper_svc = hyper::service::service_fn(
+                    move |mut req: hyper::Request<hyper::body::Incoming>| {
+                        let mut svc = svc.clone();
+                        req.extensions_mut().insert(ConnectInfo(peer));
+                        async move {
+                            use tower::Service as _;
+                            let axum_req = req.map(axum::body::Body::new);
+                            svc.call(axum_req).await
+                        }
+                    },
+                );
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(io, hyper_svc)
+                .await;
+            });
+        }
+    } else {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .context("running desk HTTP server")
+    }
+}
