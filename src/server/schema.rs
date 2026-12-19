@@ -102,15 +102,9 @@ pub async fn halo_plugin_discovery(State(state): State<AppState>) -> Json<Value>
         "ready_path": "/readyz",
         "api_prefix": "/api/v1",
         "nav": [
-            { "id": "dashboard", "label": "Dashboard", "path": "/dashboard" },
-            { "id": "board", "label": "Board", "path": "/board" },
-            { "id": "backlog", "label": "Backlog", "path": "/backlog" },
-            { "id": "list", "label": "List", "path": "/list" },
-            { "id": "cycles", "label": "Cycles", "path": "/cycles" },
-            { "id": "roadmap", "label": "Roadmap", "path": "/roadmap" },
-            { "id": "reports", "label": "Reports", "path": "/reports" },
-            { "id": "calendar", "label": "Calendar", "path": "/calendar" },
-            { "id": "triage", "label": "Triage", "path": "/triage" },
+            { "id": "work", "label": "Work", "path": "/work" },
+            { "id": "plan", "label": "Plan", "path": "/plan" },
+            { "id": "insights", "label": "Insights", "path": "/insights" },
             { "id": "inbox", "label": "Inbox", "path": "/inbox" },
             { "id": "settings", "label": "Settings", "path": "/settings" }
         ]
