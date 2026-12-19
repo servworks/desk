@@ -1,8 +1,10 @@
 pub mod admin;
 pub mod auth_api;
 pub mod integrations;
+pub mod ops;
 pub mod planning;
 pub mod projects;
+pub mod reports;
 pub mod schema;
 pub mod state;
 pub mod tickets;
@@ -103,8 +105,76 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/projects/{key}/automations/{id}",
-            delete(projects::delete_automation),
+            patch(projects::update_automation).delete(projects::delete_automation),
         )
+        .route(
+            "/projects/{key}/transitions",
+            get(projects::list_transitions).post(projects::create_transition),
+        )
+        .route(
+            "/projects/{key}/transitions/{id}",
+            delete(projects::delete_transition),
+        )
+        .route(
+            "/projects/{key}/components",
+            get(projects::list_components).post(projects::create_component),
+        )
+        .route(
+            "/projects/{key}/components/{id}",
+            delete(projects::delete_component),
+        )
+        .route(
+            "/projects/{key}/members",
+            get(projects::list_members).post(projects::upsert_member),
+        )
+        .route(
+            "/projects/{key}/members/{sub}",
+            delete(projects::delete_member),
+        )
+        .route(
+            "/projects/{key}/sla-policies",
+            get(projects::list_sla_policies).post(projects::create_sla_policy),
+        )
+        .route(
+            "/projects/{key}/sla-policies/{id}",
+            delete(projects::delete_sla_policy),
+        )
+        .route(
+            "/projects/{key}/intake-forms",
+            get(projects::list_intake_forms).post(projects::create_intake_form),
+        )
+        .route(
+            "/projects/{key}/intake-forms/{id}",
+            delete(projects::delete_intake_form),
+        )
+        // Agile reports & analytics
+        .route(
+            "/projects/{key}/reports/burndown",
+            get(reports::report_burndown),
+        )
+        .route(
+            "/projects/{key}/reports/burnup",
+            get(reports::report_burnup),
+        )
+        .route(
+            "/projects/{key}/reports/velocity",
+            get(reports::report_velocity),
+        )
+        .route("/projects/{key}/reports/cfd", get(reports::report_cfd))
+        .route(
+            "/projects/{key}/reports/cycle-time",
+            get(reports::report_cycle_time),
+        )
+        .route(
+            "/projects/{key}/reports/created-vs-resolved",
+            get(reports::report_created_vs_resolved),
+        )
+        .route(
+            "/projects/{key}/dashboard",
+            get(ops::project_dashboard_summary),
+        )
+        .route("/projects/{key}/export", get(ops::export_project))
+        .route("/projects/{key}/import", post(ops::import_project))
         // Planning: cycles, milestones, triage
         .route(
             "/projects/{key}/cycles",
@@ -141,6 +211,19 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(tickets::delete_ticket),
         )
         .route("/tickets/{key}/move", post(tickets::move_ticket))
+        .route("/tickets/{key}/clone", post(tickets::clone_ticket))
+        .route(
+            "/tickets/{key}/move-project",
+            post(tickets::move_ticket_project),
+        )
+        .route(
+            "/tickets/{key}/watchers",
+            get(tickets::list_watchers).post(tickets::add_watcher),
+        )
+        .route(
+            "/tickets/{key}/watchers/{sub}",
+            delete(tickets::remove_watcher),
+        )
         .route("/tickets/{key}/context", get(tickets::get_ticket_context))
         .route(
             "/tickets/{key}/triage/{action}",
@@ -152,7 +235,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/tickets/{key}/comments/{id}",
-            delete(tickets::delete_comment),
+            patch(tickets::update_comment).delete(tickets::delete_comment),
         )
         .route(
             "/tickets/{key}/comments/{id}/reactions",
@@ -191,13 +274,27 @@ pub fn build_router(state: AppState) -> Router {
             "/tickets/{key}/worklogs",
             get(tickets::list_worklogs).post(tickets::create_worklog),
         )
+        .route(
+            "/tickets/{key}/worklogs/{id}",
+            patch(tickets::update_worklog).delete(tickets::delete_worklog),
+        )
         .route("/tickets/{key}/activity", get(tickets::list_activity))
-        // Views, inbox, SSE
+        // Views, dashboards, intake forms, inbox, SSE
         .route(
             "/views",
             get(projects::list_views).post(projects::create_view),
         )
         .route("/views/{id}", delete(projects::delete_view))
+        .route(
+            "/dashboards",
+            get(ops::list_dashboards).post(ops::create_dashboard),
+        )
+        .route("/dashboards/{id}", delete(ops::delete_dashboard))
+        .route("/dashboards/{id}/widgets", post(ops::add_dashboard_widget))
+        .route(
+            "/intake/{slug}",
+            get(ops::get_intake_form).post(ops::submit_intake_form),
+        )
         .route("/inbox", get(planning::list_inbox))
         .route("/inbox/read-all", post(planning::mark_inbox_read_all))
         .route("/inbox/{id}/read", post(planning::mark_inbox_read))
@@ -369,6 +466,23 @@ pub async fn run_serve(config_path: PathBuf, check_config: bool) -> Result<()> {
                     .await;
                 }
                 Ok(())
+            }
+        });
+    }
+
+    // Background SLA breach sweep + daily cycle snapshots.
+    {
+        let pool_sla = state.pool.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            let mut tick_count: u64 = 0;
+            loop {
+                ticker.tick().await;
+                let _ = crate::domain::sla::sweep_sla_breaches(&pool_sla).await;
+                if tick_count.is_multiple_of(60) {
+                    let _ = reports::record_daily_cycle_snapshots(&pool_sla).await;
+                }
+                tick_count = tick_count.wrapping_add(1);
             }
         });
     }

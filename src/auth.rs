@@ -14,7 +14,11 @@ use oath::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::ApiError;
+use crate::{
+    db::models::{Project, TicketRow},
+    error::ApiError,
+};
+use sqlx::SqlitePool;
 
 pub const SSH_NAMESPACE: &str = "servworks-login:desk";
 
@@ -173,6 +177,76 @@ impl AuthPrincipal {
         } else {
             Err(ApiError::Forbidden("admin role required".into()))
         }
+    }
+
+    /// Merges token/proxy project permissions with SQLite `project_members` roles.
+    pub async fn effective_project_perm(
+        &self,
+        pool: &SqlitePool,
+        project: &Project,
+    ) -> ProjectPerm {
+        let mut perm = self.perm_for_project(&project.key);
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT principal, principal_kind, role FROM project_members WHERE project_id = ?",
+        )
+        .bind(&project.id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+
+        for (principal, kind, role) in rows {
+            let matched = match kind.as_str() {
+                "user" => principal == self.sub,
+                "group" => self.groups.contains(&principal),
+                _ => false,
+            };
+            if !matched {
+                continue;
+            }
+            let role_perm = match role.as_str() {
+                "admin" | "maintainer" => ProjectPerm::full(),
+                "member" => ProjectPerm::member(),
+                "reporter" => ProjectPerm {
+                    read: true,
+                    write: true,
+                    triage: false,
+                    admin: false,
+                },
+                "viewer" => ProjectPerm {
+                    read: true,
+                    ..Default::default()
+                },
+                _ => ProjectPerm::default(),
+            };
+            perm.merge_or(&role_perm);
+        }
+        perm
+    }
+
+    /// Checks whether the principal can view a ticket (enforcing `security_level = 'restricted'`).
+    pub async fn can_view_ticket(&self, pool: &SqlitePool, ticket: &TicketRow) -> bool {
+        if ticket.security_level != "restricted" {
+            return true;
+        }
+        if self.admin
+            || self.perm_for_project(&ticket.project_key).admin
+            || ticket.reporter == self.sub
+            || ticket.assignee.as_deref() == Some(self.sub.as_str())
+        {
+            return true;
+        }
+        let acl: Vec<(String, String)> = sqlx::query_as(
+            "SELECT principal, principal_kind FROM ticket_security_acl WHERE ticket_id = ?",
+        )
+        .bind(&ticket.id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        acl.iter().any(|(p, k)| match k.as_str() {
+            "user" => p == &self.sub,
+            "group" => self.groups.contains(p),
+            _ => false,
+        })
     }
 }
 

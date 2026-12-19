@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use crate::{
     db::models::{
-        AutomationRule, CustomField, Label, Project, SavedView, TicketTemplate, WorkflowState,
+        AutomationRule, Component, CustomField, IntakeForm, Label, Project, ProjectMember,
+        SavedView, SlaPolicy, TicketTemplate, WorkflowState, WorkflowTransition,
     },
     domain::workflow::{
         DEFAULT_WORKFLOW_STATES, normalize_project_key, slugify, validate_category,
@@ -102,6 +103,7 @@ pub async fn create_project(
         visibility: body.visibility.unwrap_or_else(|| "internal".into()),
         next_issue_number: 1,
         repo_binding: body.repo_binding.filter(|s| !s.trim().is_empty()),
+        enforce_transitions: 0,
         archived_at: None,
         created_at: now.clone(),
         updated_at: now,
@@ -192,11 +194,55 @@ pub async fn get_project(
             .bind(&project.id)
             .fetch_all(&state.pool)
             .await?;
+    let components: Vec<Component> =
+        sqlx::query_as("SELECT * FROM components WHERE project_id = ? ORDER BY name ASC")
+            .bind(&project.id)
+            .fetch_all(&state.pool)
+            .await?;
+    let transitions: Vec<WorkflowTransition> = sqlx::query_as(
+        "SELECT * FROM workflow_transitions WHERE project_id = ? ORDER BY created_at ASC",
+    )
+    .bind(&project.id)
+    .fetch_all(&state.pool)
+    .await?;
+    let templates: Vec<TicketTemplate> =
+        sqlx::query_as("SELECT * FROM ticket_templates WHERE project_id = ? ORDER BY name ASC")
+            .bind(&project.id)
+            .fetch_all(&state.pool)
+            .await?;
+    let automations: Vec<AutomationRule> = sqlx::query_as(
+        "SELECT * FROM automation_rules WHERE project_id = ? ORDER BY created_at ASC",
+    )
+    .bind(&project.id)
+    .fetch_all(&state.pool)
+    .await?;
+    let sla_policies: Vec<SlaPolicy> =
+        sqlx::query_as("SELECT * FROM sla_policies WHERE project_id = ? ORDER BY name ASC")
+            .bind(&project.id)
+            .fetch_all(&state.pool)
+            .await?;
+    let members: Vec<ProjectMember> =
+        sqlx::query_as("SELECT * FROM project_members WHERE project_id = ? ORDER BY principal ASC")
+            .bind(&project.id)
+            .fetch_all(&state.pool)
+            .await?;
+    let intake_forms: Vec<IntakeForm> =
+        sqlx::query_as("SELECT * FROM intake_forms WHERE project_id = ? ORDER BY title ASC")
+            .bind(&project.id)
+            .fetch_all(&state.pool)
+            .await?;
     Ok(Json(json!({
         "project": project,
         "states": states,
         "labels": labels,
         "fields": fields,
+        "components": components,
+        "transitions": transitions,
+        "templates": templates,
+        "automations": automations,
+        "sla_policies": sla_policies,
+        "members": members,
+        "intake_forms": intake_forms,
     })))
 }
 
@@ -208,6 +254,7 @@ pub struct UpdateProjectBody {
     pub color: Option<String>,
     pub visibility: Option<String>,
     pub repo_binding: Option<Option<String>>,
+    pub enforce_transitions: Option<bool>,
     pub archived: Option<bool>,
 }
 
@@ -244,13 +291,16 @@ pub async fn update_project(
     if let Some(rb) = body.repo_binding {
         project.repo_binding = rb.filter(|s| !s.trim().is_empty());
     }
+    if let Some(et) = body.enforce_transitions {
+        project.enforce_transitions = if et { 1 } else { 0 };
+    }
     if let Some(arch) = body.archived {
         project.archived_at = if arch { Some(now_iso()) } else { None };
     }
     project.updated_at = now_iso();
 
     sqlx::query(
-        "UPDATE projects SET name = ?, description = ?, icon = ?, color = ?, visibility = ?, repo_binding = ?, archived_at = ?, updated_at = ? WHERE id = ?",
+        "UPDATE projects SET name = ?, description = ?, icon = ?, color = ?, visibility = ?, repo_binding = ?, enforce_transitions = ?, archived_at = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&project.name)
     .bind(&project.description)
@@ -258,6 +308,7 @@ pub async fn update_project(
     .bind(&project.color)
     .bind(&project.visibility)
     .bind(&project.repo_binding)
+    .bind(project.enforce_transitions)
     .bind(&project.archived_at)
     .bind(&project.updated_at)
     .bind(&project.id)
@@ -939,5 +990,564 @@ pub async fn delete_view(
     if affected == 0 {
         return Err(ApiError::NotFound("saved view not found".into()));
     }
+    Ok(Json(json!({ "deleted": id })))
+}
+
+// --- Automation update ---
+
+#[derive(Deserialize)]
+pub struct UpdateAutomationBody {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub trigger_event: Option<String>,
+    pub condition: Option<Value>,
+    pub action_type: Option<String>,
+    pub action: Option<Value>,
+}
+
+pub async fn update_automation(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((key, id)): Path<(String, String)>,
+    Json(body): Json<UpdateAutomationBody>,
+) -> ApiResult<Json<AutomationRule>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_write(&project.key)?;
+    let mut rule: AutomationRule =
+        sqlx::query_as("SELECT * FROM automation_rules WHERE id = ? AND project_id = ?")
+            .bind(&id)
+            .bind(&project.id)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| ApiError::NotFound("automation rule not found".into()))?;
+    if let Some(n) = body.name {
+        rule.name = n.trim().to_owned();
+    }
+    if let Some(en) = body.enabled {
+        rule.enabled = if en { 1 } else { 0 };
+    }
+    if let Some(tr) = body.trigger_event {
+        rule.trigger_event = tr.trim().to_owned();
+    }
+    if let Some(c) = body.condition {
+        rule.condition_json = c.to_string();
+    }
+    if let Some(at) = body.action_type {
+        rule.action_type = at.trim().to_owned();
+    }
+    if let Some(a) = body.action {
+        rule.action_json = a.to_string();
+    }
+    sqlx::query(
+        "UPDATE automation_rules SET name = ?, enabled = ?, trigger_event = ?, condition_json = ?, action_type = ?, action_json = ? WHERE id = ?",
+    )
+    .bind(&rule.name)
+    .bind(rule.enabled)
+    .bind(&rule.trigger_event)
+    .bind(&rule.condition_json)
+    .bind(&rule.action_type)
+    .bind(&rule.action_json)
+    .bind(&rule.id)
+    .execute(&state.pool)
+    .await?;
+    Ok(Json(rule))
+}
+
+// --- Workflow transitions ---
+
+pub async fn list_transitions(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Vec<WorkflowTransition>>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_read(&project.key)?;
+    let rows = sqlx::query_as(
+        "SELECT * FROM workflow_transitions WHERE project_id = ? ORDER BY created_at ASC",
+    )
+    .bind(&project.id)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct CreateTransitionBody {
+    pub from_state_id: Option<String>,
+    pub to_state_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub conditions: Value,
+    #[serde(default)]
+    pub validators: Value,
+    #[serde(default)]
+    pub post_functions: Value,
+}
+
+pub async fn create_transition(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<CreateTransitionBody>,
+) -> ApiResult<(StatusCode, Json<WorkflowTransition>)> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_write(&project.key)?;
+    let tr = WorkflowTransition {
+        id: Uuid::now_v7().to_string(),
+        project_id: project.id,
+        from_state_id: body.from_state_id.filter(|s| !s.trim().is_empty()),
+        to_state_id: body.to_state_id,
+        name: body.name.trim().to_owned(),
+        conditions_json: if body.conditions.is_null() {
+            "{}".into()
+        } else {
+            body.conditions.to_string()
+        },
+        validators_json: if body.validators.is_null() {
+            "{}".into()
+        } else {
+            body.validators.to_string()
+        },
+        post_functions_json: if body.post_functions.is_null() {
+            "{}".into()
+        } else {
+            body.post_functions.to_string()
+        },
+        created_at: now_iso(),
+    };
+    sqlx::query(
+        "INSERT INTO workflow_transitions (id, project_id, from_state_id, to_state_id, name, conditions_json, validators_json, post_functions_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&tr.id)
+    .bind(&tr.project_id)
+    .bind(&tr.from_state_id)
+    .bind(&tr.to_state_id)
+    .bind(&tr.name)
+    .bind(&tr.conditions_json)
+    .bind(&tr.validators_json)
+    .bind(&tr.post_functions_json)
+    .bind(&tr.created_at)
+    .execute(&state.pool)
+    .await?;
+    Ok((StatusCode::CREATED, Json(tr)))
+}
+
+pub async fn delete_transition(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((key, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_write(&project.key)?;
+    sqlx::query("DELETE FROM workflow_transitions WHERE id = ? AND project_id = ?")
+        .bind(&id)
+        .bind(&project.id)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(json!({ "deleted": id })))
+}
+
+// --- Components ---
+
+pub async fn list_components(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Vec<Component>>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_read(&project.key)?;
+    let rows = sqlx::query_as("SELECT * FROM components WHERE project_id = ? ORDER BY name ASC")
+        .bind(&project.id)
+        .fetch_all(&state.pool)
+        .await?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct CreateComponentBody {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub lead: Option<String>,
+    #[serde(default = "default_assignee_mode")]
+    pub default_assignee_mode: String,
+}
+
+fn default_assignee_mode() -> String {
+    "project_default".into()
+}
+
+pub async fn create_component(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<CreateComponentBody>,
+) -> ApiResult<(StatusCode, Json<Component>)> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_write(&project.key)?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::BadRequest("component name is required".into()));
+    }
+    if !matches!(
+        body.default_assignee_mode.as_str(),
+        "project_default" | "component_lead" | "unassigned"
+    ) {
+        return Err(ApiError::BadRequest("invalid default_assignee_mode".into()));
+    }
+    let comp = Component {
+        id: Uuid::now_v7().to_string(),
+        project_id: project.id,
+        name: name.to_owned(),
+        description: body.description,
+        lead: body.lead.filter(|s| !s.trim().is_empty()),
+        default_assignee_mode: body.default_assignee_mode,
+        created_at: now_iso(),
+    };
+    sqlx::query(
+        "INSERT INTO components (id, project_id, name, description, lead, default_assignee_mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&comp.id)
+    .bind(&comp.project_id)
+    .bind(&comp.name)
+    .bind(&comp.description)
+    .bind(&comp.lead)
+    .bind(&comp.default_assignee_mode)
+    .bind(&comp.created_at)
+    .execute(&state.pool)
+    .await?;
+    Ok((StatusCode::CREATED, Json(comp)))
+}
+
+pub async fn delete_component(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((key, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_write(&project.key)?;
+    sqlx::query("DELETE FROM components WHERE id = ? AND project_id = ?")
+        .bind(&id)
+        .bind(&project.id)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(json!({ "deleted": id })))
+}
+
+// --- Project RBAC members ---
+
+pub async fn list_members(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Vec<ProjectMember>>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_read(&project.key)?;
+    let rows =
+        sqlx::query_as("SELECT * FROM project_members WHERE project_id = ? ORDER BY principal ASC")
+            .bind(&project.id)
+            .fetch_all(&state.pool)
+            .await?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct UpsertMemberBody {
+    pub principal: String,
+    #[serde(default = "default_user_kind")]
+    pub principal_kind: String,
+    #[serde(default = "default_member_role")]
+    pub role: String,
+}
+
+fn default_user_kind() -> String {
+    "user".into()
+}
+fn default_member_role() -> String {
+    "member".into()
+}
+
+pub async fn upsert_member(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<UpsertMemberBody>,
+) -> ApiResult<(StatusCode, Json<ProjectMember>)> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    let eff = principal
+        .effective_project_perm(&state.pool, &project)
+        .await;
+    if !eff.admin {
+        return Err(ApiError::Forbidden("project admin role required".into()));
+    }
+    if !matches!(body.principal_kind.as_str(), "user" | "group") {
+        return Err(ApiError::BadRequest(
+            "principal_kind must be user or group".into(),
+        ));
+    }
+    if !matches!(
+        body.role.as_str(),
+        "viewer" | "reporter" | "member" | "maintainer" | "admin"
+    ) {
+        return Err(ApiError::BadRequest("invalid project role".into()));
+    }
+    let m = ProjectMember {
+        project_id: project.id,
+        principal: body.principal.trim().to_owned(),
+        principal_kind: body.principal_kind,
+        role: body.role,
+        created_at: now_iso(),
+    };
+    sqlx::query(
+        "INSERT INTO project_members (project_id, principal, principal_kind, role, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(project_id, principal, principal_kind) DO UPDATE SET role = excluded.role",
+    )
+    .bind(&m.project_id)
+    .bind(&m.principal)
+    .bind(&m.principal_kind)
+    .bind(&m.role)
+    .bind(&m.created_at)
+    .execute(&state.pool)
+    .await?;
+    Ok((StatusCode::CREATED, Json(m)))
+}
+
+pub async fn delete_member(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((key, member_sub)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    let eff = principal
+        .effective_project_perm(&state.pool, &project)
+        .await;
+    if !eff.admin {
+        return Err(ApiError::Forbidden("project admin role required".into()));
+    }
+    sqlx::query("DELETE FROM project_members WHERE project_id = ? AND principal = ?")
+        .bind(&project.id)
+        .bind(&member_sub)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(json!({ "deleted": member_sub })))
+}
+
+// --- SLA Policies ---
+
+pub async fn list_sla_policies(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Vec<SlaPolicy>>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_read(&project.key)?;
+    let rows = sqlx::query_as("SELECT * FROM sla_policies WHERE project_id = ? ORDER BY name ASC")
+        .bind(&project.id)
+        .fetch_all(&state.pool)
+        .await?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct CreateSlaPolicyBody {
+    pub name: String,
+    #[serde(default)]
+    pub match_dql: String,
+    pub first_response_mins: Option<i64>,
+    pub resolution_mins: Option<i64>,
+    #[serde(default = "default_pause_cats")]
+    pub pause_categories: Vec<String>,
+}
+
+fn default_pause_cats() -> Vec<String> {
+    vec!["triage".into(), "canceled".into()]
+}
+
+pub async fn create_sla_policy(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<CreateSlaPolicyBody>,
+) -> ApiResult<(StatusCode, Json<SlaPolicy>)> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_write(&project.key)?;
+    let pol = SlaPolicy {
+        id: Uuid::now_v7().to_string(),
+        project_id: project.id,
+        name: body.name.trim().to_owned(),
+        match_dql: body.match_dql.trim().to_owned(),
+        first_response_mins: body.first_response_mins,
+        resolution_mins: body.resolution_mins,
+        pause_categories_json: serde_json::to_string(&body.pause_categories)
+            .unwrap_or_else(|_| "[\"triage\",\"canceled\"]".into()),
+        enabled: 1,
+        created_at: now_iso(),
+    };
+    sqlx::query(
+        "INSERT INTO sla_policies (id, project_id, name, match_dql, first_response_mins, resolution_mins, pause_categories_json, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+    )
+    .bind(&pol.id)
+    .bind(&pol.project_id)
+    .bind(&pol.name)
+    .bind(&pol.match_dql)
+    .bind(pol.first_response_mins)
+    .bind(pol.resolution_mins)
+    .bind(&pol.pause_categories_json)
+    .bind(&pol.created_at)
+    .execute(&state.pool)
+    .await?;
+    Ok((StatusCode::CREATED, Json(pol)))
+}
+
+pub async fn delete_sla_policy(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((key, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_write(&project.key)?;
+    sqlx::query("DELETE FROM sla_policies WHERE id = ? AND project_id = ?")
+        .bind(&id)
+        .bind(&project.id)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(json!({ "deleted": id })))
+}
+
+// --- Intake Forms ---
+
+pub async fn list_intake_forms(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Vec<IntakeForm>>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_read(&project.key)?;
+    let rows = sqlx::query_as("SELECT * FROM intake_forms WHERE project_id = ? ORDER BY title ASC")
+        .bind(&project.id)
+        .fetch_all(&state.pool)
+        .await?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct CreateIntakeFormBody {
+    pub slug: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_task")]
+    pub default_kind: String,
+    #[serde(default = "default_medium")]
+    pub default_priority: String,
+    #[serde(default)]
+    pub fields: Value,
+    #[serde(default)]
+    pub public_enabled: bool,
+    #[serde(default = "default_true_bool")]
+    pub require_auth: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+pub async fn create_intake_form(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<CreateIntakeFormBody>,
+) -> ApiResult<(StatusCode, Json<IntakeForm>)> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_write(&project.key)?;
+    let slug = slugify(&body.slug);
+    if slug.is_empty() {
+        return Err(ApiError::BadRequest("intake form slug is required".into()));
+    }
+    let kind =
+        validate_kind(&body.default_kind).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let prio = validate_priority(&body.default_priority)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let form = IntakeForm {
+        id: Uuid::now_v7().to_string(),
+        project_id: project.id,
+        slug,
+        title: body.title.trim().to_owned(),
+        description: body.description,
+        default_kind: kind,
+        default_priority: prio,
+        fields_json: if body.fields.is_null() {
+            "[]".into()
+        } else {
+            body.fields.to_string()
+        },
+        public_enabled: if body.public_enabled { 1 } else { 0 },
+        require_auth: if body.require_auth { 1 } else { 0 },
+        created_at: now_iso(),
+    };
+    sqlx::query(
+        "INSERT INTO intake_forms (id, project_id, slug, title, description, default_kind, default_priority, fields_json, public_enabled, require_auth, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&form.id)
+    .bind(&form.project_id)
+    .bind(&form.slug)
+    .bind(&form.title)
+    .bind(&form.description)
+    .bind(&form.default_kind)
+    .bind(&form.default_priority)
+    .bind(&form.fields_json)
+    .bind(form.public_enabled)
+    .bind(form.require_auth)
+    .bind(&form.created_at)
+    .execute(&state.pool)
+    .await?;
+    Ok((StatusCode::CREATED, Json(form)))
+}
+
+pub async fn delete_intake_form(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((key, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_write(&project.key)?;
+    sqlx::query("DELETE FROM intake_forms WHERE id = ? AND project_id = ?")
+        .bind(&id)
+        .bind(&project.id)
+        .execute(&state.pool)
+        .await?;
     Ok(Json(json!({ "deleted": id })))
 }

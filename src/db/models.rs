@@ -13,6 +13,7 @@ pub struct Project {
     pub visibility: String,
     pub next_issue_number: i64,
     pub repo_binding: Option<String>,
+    pub enforce_transitions: i64,
     pub archived_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -29,6 +30,19 @@ pub struct WorkflowState {
     pub position: i64,
     pub wip_limit: Option<i64>,
     pub is_default: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct WorkflowTransition {
+    pub id: String,
+    pub project_id: String,
+    pub from_state_id: Option<String>,
+    pub to_state_id: String,
+    pub name: String,
+    pub conditions_json: String,
+    pub validators_json: String,
+    pub post_functions_json: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -49,11 +63,24 @@ pub struct Cycle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CycleSnapshot {
+    pub id: String,
+    pub cycle_id: String,
+    pub snapshot_date: String,
+    pub total_count: i64,
+    pub done_count: i64,
+    pub in_progress_count: i64,
+    pub total_points: f64,
+    pub done_points: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Milestone {
     pub id: String,
     pub project_id: String,
     pub name: String,
     pub description: String,
+    pub start_date: Option<String>,
     pub target_date: Option<String>,
     pub status: String,
     pub bank_cache: Option<String>,
@@ -81,9 +108,14 @@ pub struct TicketRow {
     pub cycle_id: Option<String>,
     pub milestone_id: Option<String>,
     pub estimate_points: Option<f64>,
+    pub start_date: Option<String>,
     pub due_at: Option<String>,
     pub sla_breach_at: Option<String>,
     pub snoozed_until: Option<String>,
+    pub resolution: Option<String>,
+    pub original_estimate_minutes: Option<i64>,
+    pub remaining_estimate_minutes: Option<i64>,
+    pub security_level: String,
     pub board_rank: String,
     pub archived_at: Option<String>,
     pub created_at: String,
@@ -100,10 +132,22 @@ pub struct TicketSummary {
     pub state_category: String,
     pub state_color: String,
     pub labels: Vec<Label>,
+    pub components: Vec<Component>,
     pub subtask_total: i64,
     pub subtask_done: i64,
     pub comment_count: i64,
+    pub watcher_count: i64,
     pub dev_links: Vec<DevLink>,
+    pub sla_status: Option<SlaStatusView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlaStatusView {
+    pub policy_name: String,
+    pub remaining_response_mins: Option<i64>,
+    pub remaining_resolution_mins: Option<i64>,
+    pub paused: bool,
+    pub breached: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -113,6 +157,25 @@ pub struct Label {
     pub name: String,
     pub color: String,
     pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Component {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub description: String,
+    pub lead: Option<String>,
+    pub default_assignee_mode: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketVersionView {
+    pub milestone_id: String,
+    pub name: String,
+    pub relation: String,
+    pub bank_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -283,6 +346,78 @@ pub struct AutomationRule {
     pub condition_json: String,
     pub action_type: String,
     pub action_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ProjectMember {
+    pub project_id: String,
+    pub principal: String,
+    pub principal_kind: String,
+    pub role: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SlaPolicy {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub match_dql: String,
+    pub first_response_mins: Option<i64>,
+    pub resolution_mins: Option<i64>,
+    pub pause_categories_json: String,
+    pub enabled: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct TicketSlaState {
+    pub ticket_id: String,
+    pub policy_id: String,
+    pub started_at: String,
+    pub paused_at: Option<String>,
+    pub elapsed_mins: i64,
+    pub first_responded_at: Option<String>,
+    pub resolved_at: Option<String>,
+    pub breached_response: i64,
+    pub breached_resolution: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Dashboard {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub owner: String,
+    pub shared: i64,
+    pub name: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct DashboardWidget {
+    pub id: String,
+    pub dashboard_id: String,
+    pub kind: String,
+    pub title: String,
+    pub config_json: String,
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct IntakeForm {
+    pub id: String,
+    pub project_id: String,
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub default_kind: String,
+    pub default_priority: String,
+    pub fields_json: String,
+    pub public_enabled: i64,
+    pub require_auth: i64,
     pub created_at: String,
 }
 

@@ -18,13 +18,16 @@ use uuid::Uuid;
 
 use crate::{
     db::models::{
-        ActivityEntry, Attachment, ChecklistItem, CommentRow, CommentView, CustomFieldValue,
-        DevLink, Label, ReactionSummary, TicketLinkView, TicketRow, TicketSummary, WorkflowState,
-        Worklog,
+        ActivityEntry, Attachment, ChecklistItem, CommentRow, CommentView, Component, CustomField,
+        CustomFieldValue, DevLink, Label, ReactionSummary, TicketLinkView, TicketRow,
+        TicketSummary, TicketTemplate, TicketVersionView, WorkflowState, Worklog,
     },
     domain::{
+        automation::{AutomationContext, evaluate_rules},
         dql::{parse_dql, push_expr_sql, push_sort_sql},
         lexorank::{needs_rebalance, rank_between, rebalance_ranks},
+        sla::{compute_sla_view, mark_first_response, sync_ticket_slas},
+        transitions::{record_state_transition, validate_transition},
         workflow::{
             check_no_blocks_cycle, check_no_parent_cycle, extract_user_mentions, validate_kind,
             validate_link_kind, validate_priority,
@@ -37,15 +40,31 @@ use crate::{
     },
 };
 
+/// Resolves a ticket by current key (`HIVE-42`), UUID, or historical moved-key alias.
 pub async fn resolve_ticket(state: &AppState, key_or_id: &str) -> ApiResult<TicketRow> {
     let trimmed = key_or_id.trim();
     let upper = trimmed.to_ascii_uppercase();
-    sqlx::query_as::<_, TicketRow>("SELECT * FROM tickets WHERE upper(key_text) = ? OR id = ?")
-        .bind(&upper)
-        .bind(trimmed)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("ticket {key_or_id:?} not found")))
+    if let Some(t) =
+        sqlx::query_as::<_, TicketRow>("SELECT * FROM tickets WHERE upper(key_text) = ? OR id = ?")
+            .bind(&upper)
+            .bind(trimmed)
+            .fetch_optional(&state.pool)
+            .await?
+    {
+        return Ok(t);
+    }
+    if let Some(t) = sqlx::query_as::<_, TicketRow>(
+        "SELECT t.* FROM tickets t JOIN ticket_key_aliases a ON a.ticket_id = t.id WHERE upper(a.old_key) = ?",
+    )
+    .bind(&upper)
+    .fetch_optional(&state.pool)
+    .await?
+    {
+        return Ok(t);
+    }
+    Err(ApiError::NotFound(format!(
+        "ticket {key_or_id:?} not found"
+    )))
 }
 
 async fn resolve_state_for_project(
@@ -75,6 +94,108 @@ async fn resolve_state_for_project(
     .ok_or_else(|| ApiError::BadRequest("project has no workflow states".into()))
 }
 
+fn validate_custom_field_value(cf: &CustomField, val: &Value) -> Result<(), ApiError> {
+    if val.is_null() {
+        if cf.required != 0 {
+            return Err(ApiError::BadRequest(format!(
+                "custom field '{}' is required",
+                cf.name
+            )));
+        }
+        return Ok(());
+    }
+    let opts: Vec<String> = serde_json::from_str(&cf.options_json).unwrap_or_default();
+    match cf.field_type.as_str() {
+        "text" | "date" | "user" | "url" => {
+            if !val.is_string() {
+                return Err(ApiError::BadRequest(format!(
+                    "custom field '{}' expects a string",
+                    cf.name
+                )));
+            }
+        }
+        "number" => {
+            if !val.is_number() {
+                return Err(ApiError::BadRequest(format!(
+                    "custom field '{}' expects a number",
+                    cf.name
+                )));
+            }
+        }
+        "bool" => {
+            if !val.is_boolean() {
+                return Err(ApiError::BadRequest(format!(
+                    "custom field '{}' expects a boolean",
+                    cf.name
+                )));
+            }
+        }
+        "select" => {
+            let s = val.as_str().ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "custom field '{}' expects a string option",
+                    cf.name
+                ))
+            })?;
+            if !opts.is_empty() && !opts.iter().any(|o| o == s) {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid option {s:?} for custom field '{}'",
+                    cf.name
+                )));
+            }
+        }
+        "multi_select" => {
+            let arr = val.as_array().ok_or_else(|| {
+                ApiError::BadRequest(format!("custom field '{}' expects an array", cf.name))
+            })?;
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    ApiError::BadRequest(format!(
+                        "custom field '{}' array elements must be strings",
+                        cf.name
+                    ))
+                })?;
+                if !opts.is_empty() && !opts.iter().any(|o| o == s) {
+                    return Err(ApiError::BadRequest(format!(
+                        "invalid option {s:?} for custom field '{}'",
+                        cf.name
+                    )));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn notify_watchers(
+    state: &AppState,
+    ticket: &TicketRow,
+    kind: &str,
+    actor: &str,
+    title: &str,
+    body: &str,
+) {
+    let subs: Vec<String> = sqlx::query_scalar("SELECT user_sub FROM watchers WHERE ticket_id = ?")
+        .bind(&ticket.id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default();
+    for sub in subs {
+        state
+            .notify(
+                &sub,
+                Some(&ticket.id),
+                Some(&ticket.key_text),
+                kind,
+                actor,
+                title,
+                body,
+            )
+            .await;
+    }
+}
+
 pub async fn hydrate_summaries(
     state: &AppState,
     rows: Vec<TicketRow>,
@@ -82,17 +203,16 @@ pub async fn hydrate_summaries(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let state_ids: Vec<&str> = rows.iter().map(|r| r.state_id.as_str()).collect();
     let mut state_map: HashMap<String, WorkflowState> = HashMap::new();
-    for sid in state_ids {
-        if !state_map.contains_key(sid)
+    for r in &rows {
+        if !state_map.contains_key(&r.state_id)
             && let Ok(ws) =
                 sqlx::query_as::<_, WorkflowState>("SELECT * FROM workflow_states WHERE id = ?")
-                    .bind(sid)
+                    .bind(&r.state_id)
                     .fetch_one(&state.pool)
                     .await
         {
-            state_map.insert(sid.to_owned(), ws);
+            state_map.insert(r.state_id.clone(), ws);
         }
     }
 
@@ -101,6 +221,12 @@ pub async fn hydrate_summaries(
         let ws = state_map.get(&t.state_id);
         let labels: Vec<Label> = sqlx::query_as(
             "SELECT l.* FROM labels l JOIN ticket_labels tl ON tl.label_id = l.id WHERE tl.ticket_id = ? ORDER BY l.name ASC",
+        )
+        .bind(&t.id)
+        .fetch_all(&state.pool)
+        .await?;
+        let components: Vec<Component> = sqlx::query_as(
+            "SELECT c.* FROM components c JOIN ticket_components tc ON tc.component_id = c.id WHERE tc.ticket_id = ? ORDER BY c.name ASC",
         )
         .bind(&t.id)
         .fetch_all(&state.pool)
@@ -118,12 +244,18 @@ pub async fn hydrate_summaries(
                 .bind(&t.id)
                 .fetch_one(&state.pool)
                 .await?;
+        let watcher_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM watchers WHERE ticket_id = ?")
+                .bind(&t.id)
+                .fetch_one(&state.pool)
+                .await?;
         let dev_links: Vec<DevLink> = sqlx::query_as(
             "SELECT * FROM dev_links WHERE ticket_id = ? ORDER BY updated_at DESC LIMIT 8",
         )
         .bind(&t.id)
         .fetch_all(&state.pool)
         .await?;
+        let sla_status = compute_sla_view(&state.pool, &t.id).await;
 
         out.push(TicketSummary {
             state_name: ws
@@ -138,10 +270,13 @@ pub async fn hydrate_summaries(
                 .unwrap_or_else(|| "#64748b".into()),
             ticket: t,
             labels,
+            components,
             subtask_total: sub_total,
             subtask_done: sub_done,
             comment_count,
+            watcher_count,
             dev_links,
+            sla_status,
         });
     }
     Ok(out)
@@ -187,7 +322,13 @@ pub async fn list_tickets(
     }
     if let Some(ref proj) = q.project {
         let p = resolve_project(&state, proj).await?;
-        principal.require_project_read(&p.key)?;
+        let eff = principal.effective_project_perm(&state.pool, &p).await;
+        if !eff.read {
+            return Err(ApiError::Forbidden(format!(
+                "missing read permission for project {}",
+                p.key
+            )));
+        }
         qb.push(" AND t.project_id = ");
         qb.push_bind(p.id);
     }
@@ -205,10 +346,14 @@ pub async fn list_tickets(
     qb.push_bind(offset);
 
     let rows: Vec<TicketRow> = qb.build_query_as().fetch_all(&state.pool).await?;
-    let visible: Vec<TicketRow> = rows
-        .into_iter()
-        .filter(|r| principal.perm_for_project(&r.project_key).read)
-        .collect();
+    let mut visible = Vec::with_capacity(rows.len());
+    for r in rows {
+        if principal.perm_for_project(&r.project_key).read
+            && principal.can_view_ticket(&state.pool, &r).await
+        {
+            visible.push(r);
+        }
+    }
     let summaries = hydrate_summaries(&state, visible).await?;
     Ok(Json(summaries))
 }
@@ -219,10 +364,10 @@ pub struct CreateTicketBody {
     pub title: String,
     #[serde(default)]
     pub description_md: String,
-    #[serde(default = "default_kind")]
-    pub kind: String,
-    #[serde(default = "default_prio")]
-    pub priority: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
@@ -236,22 +381,33 @@ pub struct CreateTicketBody {
     #[serde(default)]
     pub estimate_points: Option<f64>,
     #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
     pub due_at: Option<String>,
     #[serde(default)]
     pub sla_breach_at: Option<String>,
     #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub original_estimate_minutes: Option<i64>,
+    #[serde(default)]
+    pub security_level: Option<String>,
+    #[serde(default)]
+    pub security_acl: Vec<String>,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub components: Vec<String>,
+    #[serde(default)]
+    pub affects_versions: Vec<String>,
+    #[serde(default)]
+    pub fix_versions: Vec<String>,
     #[serde(default)]
     pub checklist: Vec<String>,
     #[serde(default)]
     pub custom_fields: BTreeMap<String, Value>,
-}
-
-fn default_kind() -> String {
-    "task".into()
-}
-fn default_prio() -> String {
-    "medium".into()
 }
 
 pub async fn create_ticket(
@@ -262,20 +418,121 @@ pub async fn create_ticket(
 ) -> ApiResult<(StatusCode, Json<TicketSummary>)> {
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let project = resolve_project(&state, &body.project).await?;
-    principal.require_project_write(&project.key)?;
+    let eff = principal
+        .effective_project_perm(&state.pool, &project)
+        .await;
+    if !eff.write {
+        return Err(ApiError::Forbidden(format!(
+            "missing write permission for project {}",
+            project.key
+        )));
+    }
 
-    let title = body.title.trim();
+    // Apply optional ticket template defaults.
+    let tpl: Option<TicketTemplate> = if let Some(ref tid) = body.template_id {
+        sqlx::query_as(
+            "SELECT * FROM ticket_templates WHERE project_id = ? AND (id = ? OR lower(name) = ?)",
+        )
+        .bind(&project.id)
+        .bind(tid)
+        .bind(tid.to_ascii_lowercase())
+        .fetch_optional(&state.pool)
+        .await?
+    } else {
+        None
+    };
+
+    let mut title = body.title.trim().to_owned();
+    if let Some(ref t) = tpl
+        && !t.title_prefix.is_empty()
+        && !title.starts_with(&t.title_prefix)
+    {
+        title = format!("{}{}", t.title_prefix, title);
+    }
     if title.is_empty() {
         return Err(ApiError::BadRequest("ticket title is required".into()));
     }
-    let kind = validate_kind(&body.kind).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let priority =
-        validate_priority(&body.priority).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    let description_md = if body.description_md.is_empty() {
+        tpl.as_ref().map(|t| t.body_md.clone()).unwrap_or_default()
+    } else {
+        body.description_md.clone()
+    };
+    let kind_raw = body
+        .kind
+        .as_deref()
+        .or_else(|| tpl.as_ref().map(|t| t.kind.as_str()))
+        .unwrap_or("task");
+    let prio_raw = body
+        .priority
+        .as_deref()
+        .or_else(|| tpl.as_ref().map(|t| t.priority.as_str()))
+        .unwrap_or("medium");
+    let kind = validate_kind(kind_raw).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let priority = validate_priority(prio_raw).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let ws = resolve_state_for_project(&state, &project.id, body.state.as_deref()).await?;
 
+    let security_level = body
+        .security_level
+        .as_deref()
+        .unwrap_or("default")
+        .to_ascii_lowercase();
+    if !matches!(security_level.as_str(), "default" | "restricted") {
+        return Err(ApiError::BadRequest(
+            "security_level must be default or restricted".into(),
+        ));
+    }
+
+    // Validate custom fields against project definitions.
+    let project_fields: Vec<CustomField> =
+        sqlx::query_as("SELECT * FROM custom_fields WHERE project_id = ? ORDER BY position ASC")
+            .bind(&project.id)
+            .fetch_all(&state.pool)
+            .await?;
+    for cf in &project_fields {
+        let provided = body
+            .custom_fields
+            .get(&cf.slug)
+            .or_else(|| body.custom_fields.get(&cf.id));
+        if let Some(val) = provided {
+            validate_custom_field_value(cf, val)?;
+        } else if cf.required != 0 {
+            return Err(ApiError::BadRequest(format!(
+                "required custom field '{}' ({}) is missing",
+                cf.name, cf.slug
+            )));
+        }
+    }
+
+    // Resolve components & optional auto-lead assignment.
+    let mut resolved_components: Vec<Component> = Vec::new();
+    for cref in &body.components {
+        if let Some(c) = sqlx::query_as::<_, Component>(
+            "SELECT * FROM components WHERE project_id = ? AND (id = ? OR lower(name) = ?)",
+        )
+        .bind(&project.id)
+        .bind(cref)
+        .bind(cref.to_ascii_lowercase())
+        .fetch_optional(&state.pool)
+        .await?
+        {
+            resolved_components.push(c);
+        }
+    }
+    let mut assignee = body.assignee.filter(|s| !s.trim().is_empty());
+    if assignee.is_none() {
+        for c in &resolved_components {
+            if c.default_assignee_mode == "component_lead"
+                && let Some(ref lead) = c.lead
+            {
+                assignee = Some(lead.clone());
+                break;
+            }
+        }
+    }
+
     let parent_id = if let Some(ref p_ref) = body.parent {
-        let parent = resolve_ticket(&state, p_ref).await?;
-        Some(parent.id)
+        Some(resolve_ticket(&state, p_ref).await?.id)
     } else {
         None
     };
@@ -296,6 +553,24 @@ pub async fn create_ticket(
         None
     };
 
+    let mut labels = body.labels.clone();
+    if let Some(ref t) = tpl
+        && let Ok(tpl_lbls) = serde_json::from_str::<Vec<String>>(&t.labels_json)
+    {
+        for l in tpl_lbls {
+            if !labels.iter().any(|x| x.eq_ignore_ascii_case(&l)) {
+                labels.push(l);
+            }
+        }
+    }
+    let mut checklist = body.checklist.clone();
+    if checklist.is_empty()
+        && let Some(ref t) = tpl
+        && let Ok(tpl_chk) = serde_json::from_str::<Vec<String>>(&t.checklist_json)
+    {
+        checklist = tpl_chk;
+    }
+
     let mut tx = state.pool.begin().await?;
     let next_num: i64 = sqlx::query_scalar(
         "UPDATE projects SET next_issue_number = next_issue_number + 1, updated_at = ? WHERE id = ? RETURNING next_issue_number - 1",
@@ -314,19 +589,24 @@ pub async fn create_ticket(
         number: next_num,
         key_text: key_text.clone(),
         kind,
-        title: title.to_owned(),
-        description_md: body.description_md.clone(),
+        title,
+        description_md,
         state_id: ws.id.clone(),
         priority,
-        assignee: body.assignee.filter(|s| !s.trim().is_empty()),
+        assignee,
         reporter: principal.sub.clone(),
         parent_id,
         cycle_id: body.cycle_id.filter(|s| !s.trim().is_empty()),
         milestone_id: body.milestone_id.filter(|s| !s.trim().is_empty()),
         estimate_points: body.estimate_points,
+        start_date: body.start_date.filter(|s| !s.trim().is_empty()),
         due_at: body.due_at.filter(|s| !s.trim().is_empty()),
         sla_breach_at: body.sla_breach_at.filter(|s| !s.trim().is_empty()),
         snoozed_until: None,
+        resolution: body.resolution.filter(|s| !s.trim().is_empty()),
+        original_estimate_minutes: body.original_estimate_minutes,
+        remaining_estimate_minutes: body.original_estimate_minutes,
+        security_level,
         board_rank,
         archived_at: None,
         created_at: now.clone(),
@@ -334,14 +614,13 @@ pub async fn create_ticket(
         completed_at,
     };
 
-    sqlx::query(
-        concat!(
-            "INSERT INTO tickets (id, project_id, project_key, number, key_text, kind, title, description_md, ",
-            "state_id, priority, assignee, reporter, parent_id, cycle_id, milestone_id, estimate_points, ",
-            "due_at, sla_breach_at, board_rank, created_at, updated_at, completed_at) ",
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        ),
-    )
+    sqlx::query(concat!(
+        "INSERT INTO tickets (id, project_id, project_key, number, key_text, kind, title, description_md, ",
+        "state_id, priority, assignee, reporter, parent_id, cycle_id, milestone_id, estimate_points, ",
+        "start_date, due_at, sla_breach_at, resolution, original_estimate_minutes, remaining_estimate_minutes, ",
+        "security_level, board_rank, created_at, updated_at, completed_at) ",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ))
     .bind(&ticket.id)
     .bind(&ticket.project_id)
     .bind(&ticket.project_key)
@@ -358,8 +637,13 @@ pub async fn create_ticket(
     .bind(&ticket.cycle_id)
     .bind(&ticket.milestone_id)
     .bind(ticket.estimate_points)
+    .bind(&ticket.start_date)
     .bind(&ticket.due_at)
     .bind(&ticket.sla_breach_at)
+    .bind(&ticket.resolution)
+    .bind(ticket.original_estimate_minutes)
+    .bind(ticket.remaining_estimate_minutes)
+    .bind(&ticket.security_level)
     .bind(&ticket.board_rank)
     .bind(&ticket.created_at)
     .bind(&ticket.updated_at)
@@ -367,7 +651,39 @@ pub async fn create_ticket(
     .execute(&mut *tx)
     .await?;
 
-    for lbl_ref in &body.labels {
+    // Auto-watch reporter & assignee.
+    sqlx::query(
+        "INSERT OR IGNORE INTO watchers (ticket_id, user_sub, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(&ticket.id)
+    .bind(&ticket.reporter)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(ref a) = ticket.assignee {
+        sqlx::query(
+            "INSERT OR IGNORE INTO watchers (ticket_id, user_sub, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(&ticket.id)
+        .bind(a)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    for sub in &body.security_acl {
+        if !sub.trim().is_empty() {
+            sqlx::query(
+                "INSERT OR IGNORE INTO ticket_security_acl (ticket_id, principal, principal_kind) VALUES (?, ?, 'user')",
+            )
+            .bind(&ticket.id)
+            .bind(sub.trim())
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    for lbl_ref in &labels {
         let lbl_id: Option<String> = sqlx::query_scalar(
             "SELECT id FROM labels WHERE (project_id = ? OR project_id IS NULL) AND (id = ? OR lower(name) = ?)",
         )
@@ -396,7 +712,36 @@ pub async fn create_ticket(
             .await?;
     }
 
-    for (idx, item) in body.checklist.iter().enumerate() {
+    for c in &resolved_components {
+        sqlx::query(
+            "INSERT OR IGNORE INTO ticket_components (ticket_id, component_id) VALUES (?, ?)",
+        )
+        .bind(&ticket.id)
+        .bind(&c.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    for mid in &body.affects_versions {
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO ticket_versions (ticket_id, milestone_id, relation) VALUES (?, ?, 'affects')",
+        )
+        .bind(&ticket.id)
+        .bind(mid)
+        .execute(&mut *tx)
+        .await;
+    }
+    for mid in &body.fix_versions {
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO ticket_versions (ticket_id, milestone_id, relation) VALUES (?, ?, 'fix')",
+        )
+        .bind(&ticket.id)
+        .bind(mid)
+        .execute(&mut *tx)
+        .await;
+    }
+
+    for (idx, item) in checklist.iter().enumerate() {
         if !item.trim().is_empty() {
             sqlx::query(
                 "INSERT INTO ticket_checklists (id, ticket_id, text, done, position, created_at) VALUES (?, ?, ?, 0, ?, ?)",
@@ -411,21 +756,17 @@ pub async fn create_ticket(
         }
     }
 
-    for (slug, val) in &body.custom_fields {
-        if let Some(fid) = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM custom_fields WHERE project_id = ? AND (slug = ? OR id = ?)",
-        )
-        .bind(&project.id)
-        .bind(slug)
-        .bind(slug)
-        .fetch_optional(&mut *tx)
-        .await?
+    for cf in &project_fields {
+        if let Some(val) = body
+            .custom_fields
+            .get(&cf.slug)
+            .or_else(|| body.custom_fields.get(&cf.id))
         {
             sqlx::query(
                 "INSERT INTO ticket_custom_values (ticket_id, field_id, value_json) VALUES (?, ?, ?) ON CONFLICT(ticket_id, field_id) DO UPDATE SET value_json = excluded.value_json",
             )
             .bind(&ticket.id)
-            .bind(&fid)
+            .bind(&cf.id)
             .bind(val.to_string())
             .execute(&mut *tx)
             .await?;
@@ -438,6 +779,25 @@ pub async fn create_ticket(
         .metrics
         .tickets_created_total
         .fetch_add(1, Ordering::Relaxed);
+    record_state_transition(
+        &state.pool,
+        &ticket.id,
+        &project.id,
+        None,
+        &ws,
+        &principal.sub,
+    )
+    .await;
+    sync_ticket_slas(&state.pool, &ticket, &ws.category).await;
+    let _ = evaluate_rules(
+        &state.pool,
+        "ticket.created",
+        &ticket,
+        &AutomationContext::default(),
+        0,
+    )
+    .await;
+
     state
         .record_activity(
             &project.id,
@@ -475,7 +835,8 @@ pub async fn create_ticket(
             .await;
     }
 
-    let summary = hydrate_summaries(&state, vec![ticket])
+    let refreshed = resolve_ticket(&state, &ticket.id).await?;
+    let summary = hydrate_summaries(&state, vec![refreshed])
         .await?
         .pop()
         .unwrap();
@@ -532,9 +893,35 @@ async fn load_ticket_detail(state: &AppState, ticket: TicketRow) -> ApiResult<Va
             .bind(&ticket.id)
             .fetch_all(&state.pool)
             .await?;
+    let logged_minutes_total: i64 = worklogs.iter().map(|w| w.minutes).sum();
+    let watchers: Vec<String> = sqlx::query_scalar(
+        "SELECT user_sub FROM watchers WHERE ticket_id = ? ORDER BY created_at ASC",
+    )
+    .bind(&ticket.id)
+    .fetch_all(&state.pool)
+    .await?;
+    let versions_raw: Vec<(String, String, String, Option<String>)> = sqlx::query_as(concat!(
+        "SELECT m.id, m.name, tv.relation, m.bank_version ",
+        "FROM ticket_versions tv JOIN milestones m ON m.id = tv.milestone_id ",
+        "WHERE tv.ticket_id = ? ORDER BY m.name ASC"
+    ))
+    .bind(&ticket.id)
+    .fetch_all(&state.pool)
+    .await?;
+    let versions: Vec<TicketVersionView> = versions_raw
+        .into_iter()
+        .map(
+            |(milestone_id, name, relation, bank_version)| TicketVersionView {
+                milestone_id,
+                name,
+                relation,
+                bank_version,
+            },
+        )
+        .collect();
     let custom_values = load_custom_values(state, &ticket.id).await?;
     let activity: Vec<ActivityEntry> = sqlx::query_as(
-        "SELECT * FROM activity_log WHERE ticket_id = ? ORDER BY created_at DESC LIMIT 50",
+        "SELECT * FROM activity_log WHERE ticket_id = ? ORDER BY created_at DESC LIMIT 80",
     )
     .bind(&ticket.id)
     .fetch_all(&state.pool)
@@ -550,6 +937,9 @@ async fn load_ticket_detail(state: &AppState, ticket: TicketRow) -> ApiResult<Va
         "attachments": attachments,
         "dev_links": dev_links,
         "worklogs": worklogs,
+        "logged_minutes_total": logged_minutes_total,
+        "watchers": watchers,
+        "versions": versions,
         "custom_fields": custom_values,
         "activity": activity,
     }))
@@ -683,6 +1073,9 @@ pub async fn get_ticket(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let ticket = resolve_ticket(&state, &key).await?;
     principal.require_project_read(&ticket.project_key)?;
+    if !principal.can_view_ticket(&state.pool, &ticket).await {
+        return Err(ApiError::Forbidden("ticket is restricted".into()));
+    }
     Ok(Json(load_ticket_detail(&state, ticket).await?))
 }
 
@@ -695,6 +1088,9 @@ pub async fn get_ticket_context(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let ticket = resolve_ticket(&state, &key).await?;
     principal.require_project_read(&ticket.project_key)?;
+    if !principal.can_view_ticket(&state.pool, &ticket).await {
+        return Err(ApiError::Forbidden("ticket is restricted".into()));
+    }
 
     let detail = load_ticket_detail(&state, ticket.clone()).await?;
     let branch_slug: String = ticket
@@ -740,10 +1136,19 @@ pub struct UpdateTicketBody {
     pub cycle_id: Option<Option<String>>,
     pub milestone_id: Option<Option<String>>,
     pub estimate_points: Option<Option<f64>>,
+    pub start_date: Option<Option<String>>,
     pub due_at: Option<Option<String>>,
     pub sla_breach_at: Option<Option<String>>,
+    pub resolution: Option<Option<String>>,
+    pub original_estimate_minutes: Option<Option<i64>>,
+    pub remaining_estimate_minutes: Option<Option<i64>>,
+    pub security_level: Option<String>,
+    pub security_acl: Option<Vec<String>>,
     pub archived: Option<bool>,
     pub labels: Option<Vec<String>>,
+    pub components: Option<Vec<String>>,
+    pub affects_versions: Option<Vec<String>>,
+    pub fix_versions: Option<Vec<String>>,
     pub custom_fields: Option<BTreeMap<String, Value>>,
 }
 
@@ -756,10 +1161,23 @@ pub async fn update_ticket(
 ) -> ApiResult<Json<TicketSummary>> {
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let mut ticket = resolve_ticket(&state, &key).await?;
-    principal.require_project_write(&ticket.project_key)?;
+    let project = resolve_project(&state, &ticket.project_id).await?;
+    let eff = principal
+        .effective_project_perm(&state.pool, &project)
+        .await;
+    if !eff.write {
+        return Err(ApiError::Forbidden(format!(
+            "missing write permission for project {}",
+            project.key
+        )));
+    }
+    if !principal.can_view_ticket(&state.pool, &ticket).await {
+        return Err(ApiError::Forbidden("ticket is restricted".into()));
+    }
 
     let mut changes = serde_json::Map::new();
     let old_assignee = ticket.assignee.clone();
+    let mut transitioned_from_to: Option<(WorkflowState, WorkflowState)> = None;
 
     if let Some(t) = body.title {
         let trimmed = t.trim();
@@ -781,15 +1199,40 @@ pub async fn update_ticket(
         ticket.priority = validate_priority(&p).map_err(|e| ApiError::BadRequest(e.to_string()))?;
         changes.insert("priority".into(), json!(ticket.priority));
     }
+    if let Some(res) = body.resolution {
+        ticket.resolution = res.filter(|s| !s.trim().is_empty());
+        changes.insert("resolution".into(), json!(ticket.resolution));
+    }
     if let Some(ref s) = body.state {
-        let ws = resolve_state_for_project(&state, &ticket.project_id, Some(s)).await?;
-        ticket.state_id = ws.id;
-        ticket.completed_at = if ws.category == "completed" {
+        let from_ws: WorkflowState = sqlx::query_as("SELECT * FROM workflow_states WHERE id = ?")
+            .bind(&ticket.state_id)
+            .fetch_one(&state.pool)
+            .await?;
+        let to_ws = resolve_state_for_project(&state, &ticket.project_id, Some(s)).await?;
+        let post = validate_transition(
+            &state.pool,
+            &project,
+            &ticket,
+            &from_ws,
+            &to_ws,
+            &principal,
+            ticket.resolution.as_deref(),
+        )
+        .await?;
+        if let Some(res) = post.set_resolution {
+            ticket.resolution = res;
+        }
+        if let Some(a) = post.set_assignee {
+            ticket.assignee = a;
+        }
+        ticket.state_id = to_ws.id.clone();
+        ticket.completed_at = if to_ws.category == "completed" {
             Some(now_iso())
         } else {
             None
         };
-        changes.insert("state".into(), json!(ws.slug));
+        changes.insert("state".into(), json!(to_ws.slug));
+        transitioned_from_to = Some((from_ws, to_ws));
     }
     if let Some(a) = body.assignee {
         ticket.assignee = a.filter(|s| !s.trim().is_empty());
@@ -820,24 +1263,68 @@ pub async fn update_ticket(
         ticket.estimate_points = e;
         changes.insert("estimate_points".into(), json!(ticket.estimate_points));
     }
+    if let Some(sd) = body.start_date {
+        ticket.start_date = sd.filter(|s| !s.trim().is_empty());
+    }
     if let Some(d) = body.due_at {
         ticket.due_at = d.filter(|s| !s.trim().is_empty());
     }
     if let Some(s) = body.sla_breach_at {
         ticket.sla_breach_at = s.filter(|v| !v.trim().is_empty());
     }
+    if let Some(orig) = body.original_estimate_minutes {
+        ticket.original_estimate_minutes = orig;
+        if ticket.remaining_estimate_minutes.is_none() {
+            ticket.remaining_estimate_minutes = orig;
+        }
+    }
+    if let Some(rem) = body.remaining_estimate_minutes {
+        ticket.remaining_estimate_minutes = rem;
+    }
+    if let Some(sec) = body.security_level {
+        let lower = sec.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "default" | "restricted") {
+            return Err(ApiError::BadRequest(
+                "security_level must be default or restricted".into(),
+            ));
+        }
+        ticket.security_level = lower;
+    }
     if let Some(arch) = body.archived {
         ticket.archived_at = if arch { Some(now_iso()) } else { None };
     }
     ticket.updated_at = now_iso();
 
-    sqlx::query(
-        concat!(
-            "UPDATE tickets SET title = ?, description_md = ?, kind = ?, priority = ?, state_id = ?, ",
-            "assignee = ?, parent_id = ?, cycle_id = ?, milestone_id = ?, estimate_points = ?, ",
-            "due_at = ?, sla_breach_at = ?, archived_at = ?, updated_at = ?, completed_at = ? WHERE id = ?"
-        ),
-    )
+    if let Some(ref cfs) = body.custom_fields {
+        let project_fields: Vec<CustomField> =
+            sqlx::query_as("SELECT * FROM custom_fields WHERE project_id = ?")
+                .bind(&ticket.project_id)
+                .fetch_all(&state.pool)
+                .await?;
+        for (slug, val) in cfs {
+            if let Some(cf) = project_fields
+                .iter()
+                .find(|f| &f.slug == slug || &f.id == slug)
+            {
+                validate_custom_field_value(cf, val)?;
+                sqlx::query(
+                    "INSERT INTO ticket_custom_values (ticket_id, field_id, value_json) VALUES (?, ?, ?) ON CONFLICT(ticket_id, field_id) DO UPDATE SET value_json = excluded.value_json",
+                )
+                .bind(&ticket.id)
+                .bind(&cf.id)
+                .bind(val.to_string())
+                .execute(&state.pool)
+                .await?;
+            }
+        }
+    }
+
+    sqlx::query(concat!(
+        "UPDATE tickets SET title = ?, description_md = ?, kind = ?, priority = ?, state_id = ?, ",
+        "assignee = ?, parent_id = ?, cycle_id = ?, milestone_id = ?, estimate_points = ?, ",
+        "start_date = ?, due_at = ?, sla_breach_at = ?, resolution = ?, original_estimate_minutes = ?, ",
+        "remaining_estimate_minutes = ?, security_level = ?, archived_at = ?, updated_at = ?, completed_at = ? WHERE id = ?"
+    ))
     .bind(&ticket.title)
     .bind(&ticket.description_md)
     .bind(&ticket.kind)
@@ -848,14 +1335,37 @@ pub async fn update_ticket(
     .bind(&ticket.cycle_id)
     .bind(&ticket.milestone_id)
     .bind(ticket.estimate_points)
+    .bind(&ticket.start_date)
     .bind(&ticket.due_at)
     .bind(&ticket.sla_breach_at)
+    .bind(&ticket.resolution)
+    .bind(ticket.original_estimate_minutes)
+    .bind(ticket.remaining_estimate_minutes)
+    .bind(&ticket.security_level)
     .bind(&ticket.archived_at)
     .bind(&ticket.updated_at)
     .bind(&ticket.completed_at)
     .bind(&ticket.id)
     .execute(&state.pool)
     .await?;
+
+    if let Some(acl) = body.security_acl {
+        sqlx::query("DELETE FROM ticket_security_acl WHERE ticket_id = ?")
+            .bind(&ticket.id)
+            .execute(&state.pool)
+            .await?;
+        for sub in acl {
+            if !sub.trim().is_empty() {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO ticket_security_acl (ticket_id, principal, principal_kind) VALUES (?, ?, 'user')",
+                )
+                .bind(&ticket.id)
+                .bind(sub.trim())
+                .execute(&state.pool)
+                .await?;
+            }
+        }
+    }
 
     if let Some(labels) = body.labels {
         sqlx::query("DELETE FROM ticket_labels WHERE ticket_id = ?")
@@ -892,32 +1402,94 @@ pub async fn update_ticket(
         }
     }
 
-    if let Some(cfs) = body.custom_fields {
-        for (slug, val) in cfs {
-            if let Some(fid) = sqlx::query_scalar::<_, String>(
-                "SELECT id FROM custom_fields WHERE project_id = ? AND (slug = ? OR id = ?)",
+    if let Some(comps) = body.components {
+        sqlx::query("DELETE FROM ticket_components WHERE ticket_id = ?")
+            .bind(&ticket.id)
+            .execute(&state.pool)
+            .await?;
+        for cref in comps {
+            if let Some(cid) = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM components WHERE project_id = ? AND (id = ? OR lower(name) = ?)",
             )
             .bind(&ticket.project_id)
-            .bind(&slug)
-            .bind(&slug)
+            .bind(&cref)
+            .bind(cref.to_ascii_lowercase())
             .fetch_optional(&state.pool)
             .await?
             {
                 sqlx::query(
-                    "INSERT INTO ticket_custom_values (ticket_id, field_id, value_json) VALUES (?, ?, ?) ON CONFLICT(ticket_id, field_id) DO UPDATE SET value_json = excluded.value_json",
+                    "INSERT OR IGNORE INTO ticket_components (ticket_id, component_id) VALUES (?, ?)",
                 )
                 .bind(&ticket.id)
-                .bind(&fid)
-                .bind(val.to_string())
+                .bind(&cid)
                 .execute(&state.pool)
                 .await?;
             }
         }
     }
 
+    if let Some(aff) = body.affects_versions {
+        sqlx::query("DELETE FROM ticket_versions WHERE ticket_id = ? AND relation = 'affects'")
+            .bind(&ticket.id)
+            .execute(&state.pool)
+            .await?;
+        for mid in aff {
+            let _ = sqlx::query(
+                "INSERT OR IGNORE INTO ticket_versions (ticket_id, milestone_id, relation) VALUES (?, ?, 'affects')",
+            )
+            .bind(&ticket.id)
+            .bind(&mid)
+            .execute(&state.pool)
+            .await;
+        }
+    }
+    if let Some(fix) = body.fix_versions {
+        sqlx::query("DELETE FROM ticket_versions WHERE ticket_id = ? AND relation = 'fix'")
+            .bind(&ticket.id)
+            .execute(&state.pool)
+            .await?;
+        for mid in fix {
+            let _ = sqlx::query(
+                "INSERT OR IGNORE INTO ticket_versions (ticket_id, milestone_id, relation) VALUES (?, ?, 'fix')",
+            )
+            .bind(&ticket.id)
+            .bind(&mid)
+            .execute(&state.pool)
+            .await;
+        }
+    }
+
+    if let Some((from_ws, to_ws)) = transitioned_from_to {
+        record_state_transition(
+            &state.pool,
+            &ticket.id,
+            &ticket.project_id,
+            Some(&from_ws),
+            &to_ws,
+            &principal.sub,
+        )
+        .await;
+        sync_ticket_slas(&state.pool, &ticket, &to_ws.category).await;
+    } else if let Ok(ws) =
+        sqlx::query_as::<_, WorkflowState>("SELECT * FROM workflow_states WHERE id = ?")
+            .bind(&ticket.state_id)
+            .fetch_one(&state.pool)
+            .await
+    {
+        sync_ticket_slas(&state.pool, &ticket, &ws.category).await;
+    }
+
     if ticket.assignee != old_assignee
         && let Some(ref new_a) = ticket.assignee
     {
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO watchers (ticket_id, user_sub, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(&ticket.id)
+        .bind(new_a)
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await;
         state
             .notify(
                 new_a,
@@ -931,6 +1503,25 @@ pub async fn update_ticket(
             .await;
     }
 
+    notify_watchers(
+        &state,
+        &ticket,
+        "updated",
+        &principal.sub,
+        &format!("Updated {}", ticket.key_text),
+        &ticket.title,
+    )
+    .await;
+
+    let _ = evaluate_rules(
+        &state.pool,
+        "ticket.updated",
+        &ticket,
+        &AutomationContext::default(),
+        0,
+    )
+    .await;
+
     state
         .record_activity(
             &ticket.project_id,
@@ -941,10 +1532,11 @@ pub async fn update_ticket(
         )
         .await;
 
-    let project_id = ticket.project_id.clone();
-    let project_key = ticket.project_key.clone();
-    let ticket_key = ticket.key_text.clone();
-    let summary = hydrate_summaries(&state, vec![ticket])
+    let refreshed = resolve_ticket(&state, &ticket.id).await?;
+    let project_id = refreshed.project_id.clone();
+    let project_key = refreshed.project_key.clone();
+    let ticket_key = refreshed.key_text.clone();
+    let summary = hydrate_summaries(&state, vec![refreshed])
         .await?
         .pop()
         .unwrap();
@@ -966,6 +1558,8 @@ pub struct MoveTicketBody {
     pub before_ticket: Option<String>,
     #[serde(default)]
     pub after_ticket: Option<String>,
+    #[serde(default)]
+    pub resolution: Option<String>,
 }
 
 pub async fn move_ticket(
@@ -977,9 +1571,46 @@ pub async fn move_ticket(
 ) -> ApiResult<Json<TicketSummary>> {
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let mut ticket = resolve_ticket(&state, &key).await?;
-    principal.require_project_write(&ticket.project_key)?;
+    let project = resolve_project(&state, &ticket.project_id).await?;
+    let eff = principal
+        .effective_project_perm(&state.pool, &project)
+        .await;
+    if !eff.write {
+        return Err(ApiError::Forbidden(format!(
+            "missing write permission for project {}",
+            project.key
+        )));
+    }
+    if !principal.can_view_ticket(&state.pool, &ticket).await {
+        return Err(ApiError::Forbidden("ticket is restricted".into()));
+    }
 
+    let from_ws: WorkflowState = sqlx::query_as("SELECT * FROM workflow_states WHERE id = ?")
+        .bind(&ticket.state_id)
+        .fetch_one(&state.pool)
+        .await?;
     let ws = resolve_state_for_project(&state, &ticket.project_id, Some(&body.state)).await?;
+    let post = validate_transition(
+        &state.pool,
+        &project,
+        &ticket,
+        &from_ws,
+        &ws,
+        &principal,
+        body.resolution.as_deref(),
+    )
+    .await?;
+
+    if let Some(res) = body.resolution.filter(|s| !s.trim().is_empty()) {
+        ticket.resolution = Some(res);
+    }
+    if let Some(res) = post.set_resolution {
+        ticket.resolution = res;
+    }
+    if let Some(a) = post.set_assignee {
+        ticket.assignee = a;
+    }
+
     let after_rank = if let Some(ref a) = body.after_ticket {
         Some(resolve_ticket(&state, a).await?.board_rank)
     } else {
@@ -1017,10 +1648,12 @@ pub async fn move_ticket(
     };
 
     sqlx::query(
-        "UPDATE tickets SET state_id = ?, board_rank = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+        "UPDATE tickets SET state_id = ?, board_rank = ?, resolution = ?, assignee = ?, updated_at = ?, completed_at = ? WHERE id = ?",
     )
     .bind(&ticket.state_id)
     .bind(&ticket.board_rank)
+    .bind(&ticket.resolution)
+    .bind(&ticket.assignee)
     .bind(&ticket.updated_at)
     .bind(&ticket.completed_at)
     .bind(&ticket.id)
@@ -1050,6 +1683,37 @@ pub async fn move_ticket(
         tx.commit().await?;
     }
 
+    if from_ws.id != ws.id {
+        record_state_transition(
+            &state.pool,
+            &ticket.id,
+            &ticket.project_id,
+            Some(&from_ws),
+            &ws,
+            &principal.sub,
+        )
+        .await;
+        sync_ticket_slas(&state.pool, &ticket, &ws.category).await;
+        notify_watchers(
+            &state,
+            &ticket,
+            "state_changed",
+            &principal.sub,
+            &format!("{} moved to {}", ticket.key_text, ws.name),
+            &ticket.title,
+        )
+        .await;
+    }
+
+    let _ = evaluate_rules(
+        &state.pool,
+        "ticket.moved",
+        &ticket,
+        &AutomationContext::default(),
+        0,
+    )
+    .await;
+
     state
         .metrics
         .tickets_moved_total
@@ -1060,14 +1724,15 @@ pub async fn move_ticket(
             Some(&ticket.id),
             &principal.sub,
             "ticket.moved",
-            json!({ "state": ws.slug, "board_rank": ticket.board_rank }),
+            json!({ "from": from_ws.slug, "state": ws.slug, "board_rank": ticket.board_rank }),
         )
         .await;
 
-    let project_id = ticket.project_id.clone();
-    let project_key = ticket.project_key.clone();
-    let ticket_key = ticket.key_text.clone();
-    let summary = hydrate_summaries(&state, vec![ticket])
+    let refreshed = resolve_ticket(&state, &ticket.id).await?;
+    let project_id = refreshed.project_id.clone();
+    let project_key = refreshed.project_key.clone();
+    let ticket_key = refreshed.key_text.clone();
+    let summary = hydrate_summaries(&state, vec![refreshed])
         .await?
         .pop()
         .unwrap();
@@ -1107,6 +1772,11 @@ pub async fn bulk_update_tickets(
         let ticket = resolve_ticket(&state, key).await?;
         principal.require_project_write(&ticket.project_key)?;
         if let Some(ref s) = body.state {
+            let from_ws: WorkflowState =
+                sqlx::query_as("SELECT * FROM workflow_states WHERE id = ?")
+                    .bind(&ticket.state_id)
+                    .fetch_one(&state.pool)
+                    .await?;
             let ws = resolve_state_for_project(&state, &ticket.project_id, Some(s)).await?;
             let comp = if ws.category == "completed" {
                 Some(now.clone())
@@ -1122,6 +1792,15 @@ pub async fn bulk_update_tickets(
             .bind(&ticket.id)
             .execute(&state.pool)
             .await?;
+            record_state_transition(
+                &state.pool,
+                &ticket.id,
+                &ticket.project_id,
+                Some(&from_ws),
+                &ws,
+                &principal.sub,
+            )
+            .await;
         }
         if let Some(ref p) = body.priority {
             let prio = validate_priority(p).map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -1204,6 +1883,319 @@ pub async fn delete_ticket(
     Ok(Json(json!({ "deleted": ticket.key_text })))
 }
 
+// --- Clone & Cross-Project Move ---
+
+#[derive(Deserialize, Default)]
+pub struct CloneTicketBody {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default = "default_true_val")]
+    pub include_checklist: bool,
+    #[serde(default = "default_true_val")]
+    pub include_labels: bool,
+    #[serde(default)]
+    pub include_subtasks: bool,
+}
+
+fn default_true_val() -> bool {
+    true
+}
+
+pub async fn clone_ticket(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<CloneTicketBody>,
+) -> ApiResult<(StatusCode, Json<TicketSummary>)> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let orig = resolve_ticket(&state, &key).await?;
+    principal.require_project_write(&orig.project_key)?;
+    let ws = resolve_state_for_project(&state, &orig.project_id, None).await?;
+    let now = now_iso();
+
+    let mut tx = state.pool.begin().await?;
+    let next_num: i64 = sqlx::query_scalar(
+        "UPDATE projects SET next_issue_number = next_issue_number + 1, updated_at = ? WHERE id = ? RETURNING next_issue_number - 1",
+    )
+    .bind(&now)
+    .bind(&orig.project_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let new_key = format!("{}-{next_num}", orig.project_key);
+    let new_id = Uuid::now_v7().to_string();
+    let new_title = body
+        .title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Clone of {}", orig.title));
+
+    sqlx::query(concat!(
+        "INSERT INTO tickets (id, project_id, project_key, number, key_text, kind, title, description_md, ",
+        "state_id, priority, assignee, reporter, parent_id, cycle_id, milestone_id, estimate_points, ",
+        "start_date, due_at, original_estimate_minutes, remaining_estimate_minutes, security_level, board_rank, created_at, updated_at) ",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ))
+    .bind(&new_id)
+    .bind(&orig.project_id)
+    .bind(&orig.project_key)
+    .bind(next_num)
+    .bind(&new_key)
+    .bind(&orig.kind)
+    .bind(&new_title)
+    .bind(&orig.description_md)
+    .bind(&ws.id)
+    .bind(&orig.priority)
+    .bind(&orig.assignee)
+    .bind(&principal.sub)
+    .bind(&orig.parent_id)
+    .bind(&orig.cycle_id)
+    .bind(&orig.milestone_id)
+    .bind(orig.estimate_points)
+    .bind(&orig.start_date)
+    .bind(&orig.due_at)
+    .bind(orig.original_estimate_minutes)
+    .bind(orig.original_estimate_minutes)
+    .bind(&orig.security_level)
+    .bind(rank_between(Some(&orig.board_rank), None))
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    if body.include_labels {
+        sqlx::query("INSERT OR IGNORE INTO ticket_labels (ticket_id, label_id) SELECT ?, label_id FROM ticket_labels WHERE ticket_id = ?")
+            .bind(&new_id)
+            .bind(&orig.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if body.include_checklist {
+        let items: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT text, position FROM ticket_checklists WHERE ticket_id = ? ORDER BY position ASC",
+        )
+        .bind(&orig.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (txt, pos) in items {
+            sqlx::query("INSERT INTO ticket_checklists (id, ticket_id, text, done, position, created_at) VALUES (?, ?, ?, 0, ?, ?)")
+                .bind(Uuid::now_v7().to_string())
+                .bind(&new_id)
+                .bind(txt)
+                .bind(pos)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    sqlx::query("INSERT OR IGNORE INTO ticket_links (id, source_ticket_id, target_ticket_id, kind, created_by, created_at) VALUES (?, ?, ?, 'relates_to', ?, ?)")
+        .bind(Uuid::now_v7().to_string())
+        .bind(&new_id)
+        .bind(&orig.id)
+        .bind(&principal.sub)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+    if body.include_subtasks {
+        let subs: Vec<TicketRow> =
+            sqlx::query_as("SELECT * FROM tickets WHERE parent_id = ? AND archived_at IS NULL")
+                .bind(&orig.id)
+                .fetch_all(&mut *tx)
+                .await?;
+        for sub in subs {
+            let snum: i64 = sqlx::query_scalar(
+                "UPDATE projects SET next_issue_number = next_issue_number + 1, updated_at = ? WHERE id = ? RETURNING next_issue_number - 1",
+            )
+            .bind(&now)
+            .bind(&orig.project_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let skey = format!("{}-{snum}", orig.project_key);
+            sqlx::query(concat!(
+                "INSERT INTO tickets (id, project_id, project_key, number, key_text, kind, title, description_md, ",
+                "state_id, priority, reporter, parent_id, board_rank, created_at, updated_at) ",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'n', ?, ?)"
+            ))
+            .bind(Uuid::now_v7().to_string())
+            .bind(&orig.project_id)
+            .bind(&orig.project_key)
+            .bind(snum)
+            .bind(&skey)
+            .bind(&sub.kind)
+            .bind(&sub.title)
+            .bind(&sub.description_md)
+            .bind(&ws.id)
+            .bind(&sub.priority)
+            .bind(&principal.sub)
+            .bind(&new_id)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    tx.commit().await?;
+    let cloned = resolve_ticket(&state, &new_id).await?;
+    let summary = hydrate_summaries(&state, vec![cloned])
+        .await?
+        .pop()
+        .unwrap();
+    Ok((StatusCode::CREATED, Json(summary)))
+}
+
+#[derive(Deserialize)]
+pub struct MoveProjectBody {
+    pub target_project: String,
+    #[serde(default)]
+    pub target_state: Option<String>,
+}
+
+pub async fn move_ticket_project(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<MoveProjectBody>,
+) -> ApiResult<Json<TicketSummary>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let orig = resolve_ticket(&state, &key).await?;
+    principal.require_project_write(&orig.project_key)?;
+    let target = resolve_project(&state, &body.target_project).await?;
+    principal.require_project_write(&target.key)?;
+    if target.id == orig.project_id {
+        return Err(ApiError::BadRequest(
+            "ticket is already in target project".into(),
+        ));
+    }
+    let target_ws =
+        resolve_state_for_project(&state, &target.id, body.target_state.as_deref()).await?;
+    let now = now_iso();
+
+    let mut tx = state.pool.begin().await?;
+    let next_num: i64 = sqlx::query_scalar(
+        "UPDATE projects SET next_issue_number = next_issue_number + 1, updated_at = ? WHERE id = ? RETURNING next_issue_number - 1",
+    )
+    .bind(&now)
+    .bind(&target.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let new_key = format!("{}-{next_num}", target.key);
+
+    sqlx::query(
+        "INSERT OR REPLACE INTO ticket_key_aliases (old_key, ticket_id, moved_at) VALUES (?, ?, ?)",
+    )
+    .bind(&orig.key_text)
+    .bind(&orig.id)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE tickets SET project_id = ?, project_key = ?, number = ?, key_text = ?, state_id = ?, cycle_id = NULL, milestone_id = NULL, updated_at = ? WHERE id = ?",
+    )
+    .bind(&target.id)
+    .bind(&target.key)
+    .bind(next_num)
+    .bind(&new_key)
+    .bind(&target_ws.id)
+    .bind(&now)
+    .bind(&orig.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    state
+        .record_activity(
+            &target.id,
+            Some(&orig.id),
+            &principal.sub,
+            "ticket.moved_project",
+            json!({ "old_key": orig.key_text, "new_key": new_key }),
+        )
+        .await;
+
+    let moved = resolve_ticket(&state, &orig.id).await?;
+    let summary = hydrate_summaries(&state, vec![moved]).await?.pop().unwrap();
+    Ok(Json(summary))
+}
+
+// --- Watchers ---
+
+pub async fn list_watchers(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Vec<String>>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let ticket = resolve_ticket(&state, &key).await?;
+    principal.require_project_read(&ticket.project_key)?;
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT user_sub FROM watchers WHERE ticket_id = ? ORDER BY created_at ASC",
+    )
+    .bind(&ticket.id)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize, Default)]
+pub struct AddWatcherBody {
+    #[serde(default)]
+    pub user: Option<String>,
+}
+
+pub async fn add_watcher(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    body: Option<Json<AddWatcherBody>>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let ticket = resolve_ticket(&state, &key).await?;
+    principal.require_project_read(&ticket.project_key)?;
+    let target = body
+        .and_then(|b| b.0.user)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(principal.sub);
+    sqlx::query(
+        "INSERT OR IGNORE INTO watchers (ticket_id, user_sub, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(&ticket.id)
+    .bind(&target)
+    .bind(now_iso())
+    .execute(&state.pool)
+    .await?;
+    Ok(Json(
+        json!({ "watching": target, "ticket": ticket.key_text }),
+    ))
+}
+
+pub async fn remove_watcher(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((key, sub)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let ticket = resolve_ticket(&state, &key).await?;
+    principal.require_project_read(&ticket.project_key)?;
+    let target = if sub == "@me" {
+        principal.sub.as_str()
+    } else {
+        sub.as_str()
+    };
+    sqlx::query("DELETE FROM watchers WHERE ticket_id = ? AND user_sub = ?")
+        .bind(&ticket.id)
+        .bind(target)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(json!({ "unwatched": target })))
+}
+
 // --- Comments & reactions ---
 
 pub async fn list_comments(
@@ -1263,6 +2255,18 @@ pub async fn create_comment(
         .bind(&ticket.id)
         .execute(&state.pool)
         .await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO watchers (ticket_id, user_sub, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(&ticket.id)
+    .bind(&principal.sub)
+    .bind(&now)
+    .execute(&state.pool)
+    .await?;
+
+    if principal.sub != ticket.reporter {
+        mark_first_response(&state.pool, &ticket.id).await;
+    }
 
     for mentioned in extract_user_mentions(&row.body_md) {
         state
@@ -1277,19 +2281,24 @@ pub async fn create_comment(
             )
             .await;
     }
-    if let Some(ref assignee) = ticket.assignee {
-        state
-            .notify(
-                assignee,
-                Some(&ticket.id),
-                Some(&ticket.key_text),
-                "comment",
-                &principal.sub,
-                &format!("New comment on {}", ticket.key_text),
-                &row.body_md,
-            )
-            .await;
-    }
+    notify_watchers(
+        &state,
+        &ticket,
+        "comment",
+        &principal.sub,
+        &format!("New comment on {}", ticket.key_text),
+        &row.body_md,
+    )
+    .await;
+
+    let _ = evaluate_rules(
+        &state.pool,
+        "comment.created",
+        &ticket,
+        &AutomationContext::default(),
+        0,
+    )
+    .await;
 
     let view = CommentView {
         comment: row,
@@ -1313,6 +2322,43 @@ pub async fn create_comment(
         json!({ "comment": view }),
     );
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+pub async fn update_comment(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((key, comment_id)): Path<(String, String)>,
+    Json(body): Json<CreateCommentBody>,
+) -> ApiResult<Json<CommentRow>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let ticket = resolve_ticket(&state, &key).await?;
+    principal.require_project_write(&ticket.project_key)?;
+    if body.body_md.trim().is_empty() {
+        return Err(ApiError::BadRequest("comment body cannot be empty".into()));
+    }
+    let mut row: CommentRow =
+        sqlx::query_as("SELECT * FROM comments WHERE id = ? AND ticket_id = ?")
+            .bind(&comment_id)
+            .bind(&ticket.id)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| ApiError::NotFound("comment not found".into()))?;
+    if row.author != principal.sub && !principal.admin {
+        return Err(ApiError::Forbidden(
+            "only the comment author or admin can edit".into(),
+        ));
+    }
+    row.body_md = body.body_md;
+    row.edited = 1;
+    row.updated_at = now_iso();
+    sqlx::query("UPDATE comments SET body_md = ?, edited = 1, updated_at = ? WHERE id = ?")
+        .bind(&row.body_md)
+        .bind(&row.updated_at)
+        .bind(&row.id)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(row))
 }
 
 #[derive(Deserialize)]
@@ -1649,15 +2695,13 @@ pub async fn upsert_dev_link(
     } else {
         metadata.to_string()
     };
-    sqlx::query(
-        concat!(
-            "INSERT INTO dev_links (id, ticket_id, provider, kind, external_id, repo, title, url, status, metadata_json, created_at, updated_at) ",
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ",
-            "ON CONFLICT(ticket_id, provider, kind, external_id) DO UPDATE SET ",
-            "repo = excluded.repo, title = excluded.title, url = excluded.url, status = excluded.status, ",
-            "metadata_json = excluded.metadata_json, updated_at = excluded.updated_at"
-        ),
-    )
+    sqlx::query(concat!(
+        "INSERT INTO dev_links (id, ticket_id, provider, kind, external_id, repo, title, url, status, metadata_json, created_at, updated_at) ",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ",
+        "ON CONFLICT(ticket_id, provider, kind, external_id) DO UPDATE SET ",
+        "repo = excluded.repo, title = excluded.title, url = excluded.url, status = excluded.status, ",
+        "metadata_json = excluded.metadata_json, updated_at = excluded.updated_at"
+    ))
     .bind(&id)
     .bind(&ticket.id)
     .bind(provider)
@@ -1813,12 +2857,10 @@ pub async fn upload_attachment(
         uploaded_by: principal.sub.clone(),
         created_at: now_iso(),
     };
-    sqlx::query(
-        concat!(
-            "INSERT INTO attachments (id, ticket_id, filename, content_type, size_bytes, sha256, storage_backend, storage_key, uploaded_by, created_at) ",
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        ),
-    )
+    sqlx::query(concat!(
+        "INSERT INTO attachments (id, ticket_id, filename, content_type, size_bytes, sha256, storage_backend, storage_key, uploaded_by, created_at) ",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ))
     .bind(&att.id)
     .bind(&att.ticket_id)
     .bind(&att.filename)
@@ -1936,7 +2978,7 @@ pub async fn create_worklog(
     }
     let wl = Worklog {
         id: Uuid::now_v7().to_string(),
-        ticket_id: ticket.id,
+        ticket_id: ticket.id.clone(),
         author: principal.sub,
         minutes: body.minutes,
         note: body.note,
@@ -1953,7 +2995,95 @@ pub async fn create_worklog(
     .bind(&wl.logged_at)
     .execute(&state.pool)
     .await?;
+
+    if let Some(rem) = ticket.remaining_estimate_minutes {
+        let next_rem = (rem - body.minutes).max(0);
+        sqlx::query(
+            "UPDATE tickets SET remaining_estimate_minutes = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(next_rem)
+        .bind(now_iso())
+        .bind(&ticket.id)
+        .execute(&state.pool)
+        .await?;
+    }
     Ok((StatusCode::CREATED, Json(wl)))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateWorklogBody {
+    pub minutes: Option<i64>,
+    pub note: Option<String>,
+}
+
+pub async fn update_worklog(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((key, wl_id)): Path<(String, String)>,
+    Json(body): Json<UpdateWorklogBody>,
+) -> ApiResult<Json<Worklog>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let ticket = resolve_ticket(&state, &key).await?;
+    principal.require_project_write(&ticket.project_key)?;
+    let mut wl: Worklog = sqlx::query_as("SELECT * FROM worklogs WHERE id = ? AND ticket_id = ?")
+        .bind(&wl_id)
+        .bind(&ticket.id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("worklog not found".into()))?;
+    if wl.author != principal.sub && !principal.admin {
+        return Err(ApiError::Forbidden(
+            "cannot edit another user's worklog".into(),
+        ));
+    }
+    if let Some(m) = body.minutes {
+        if m <= 0 {
+            return Err(ApiError::BadRequest("minutes must be positive".into()));
+        }
+        wl.minutes = m;
+    }
+    if let Some(n) = body.note {
+        wl.note = n;
+    }
+    sqlx::query("UPDATE worklogs SET minutes = ?, note = ? WHERE id = ?")
+        .bind(wl.minutes)
+        .bind(&wl.note)
+        .bind(&wl.id)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(wl))
+}
+
+pub async fn delete_worklog(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((key, wl_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let ticket = resolve_ticket(&state, &key).await?;
+    principal.require_project_write(&ticket.project_key)?;
+    let affected = if principal.admin {
+        sqlx::query("DELETE FROM worklogs WHERE id = ? AND ticket_id = ?")
+            .bind(&wl_id)
+            .bind(&ticket.id)
+            .execute(&state.pool)
+            .await?
+            .rows_affected()
+    } else {
+        sqlx::query("DELETE FROM worklogs WHERE id = ? AND ticket_id = ? AND author = ?")
+            .bind(&wl_id)
+            .bind(&ticket.id)
+            .bind(&principal.sub)
+            .execute(&state.pool)
+            .await?
+            .rows_affected()
+    };
+    if affected == 0 {
+        return Err(ApiError::NotFound("worklog not found".into()));
+    }
+    Ok(Json(json!({ "deleted": wl_id })))
 }
 
 pub async fn list_activity(

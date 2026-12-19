@@ -342,6 +342,8 @@ pub struct CreateMilestoneBody {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
     pub target_date: Option<String>,
     #[serde(default = "default_planned")]
     pub status: String,
@@ -373,6 +375,7 @@ pub async fn create_milestone(
         project_id: project.id,
         name: body.name.trim().to_owned(),
         description: body.description,
+        start_date: body.start_date.filter(|s| !s.trim().is_empty()),
         target_date: body.target_date.filter(|s| !s.trim().is_empty()),
         status: body.status,
         bank_cache: body.bank_cache.filter(|s| !s.trim().is_empty()),
@@ -383,14 +386,15 @@ pub async fn create_milestone(
     };
     sqlx::query(
         concat!(
-            "INSERT INTO milestones (id, project_id, name, description, target_date, status, bank_cache, bank_repo, bank_version, created_at, updated_at) ",
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO milestones (id, project_id, name, description, start_date, target_date, status, bank_cache, bank_repo, bank_version, created_at, updated_at) ",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ),
     )
     .bind(&m.id)
     .bind(&m.project_id)
     .bind(&m.name)
     .bind(&m.description)
+    .bind(&m.start_date)
     .bind(&m.target_date)
     .bind(&m.status)
     .bind(&m.bank_cache)
@@ -407,6 +411,7 @@ pub async fn create_milestone(
 pub struct UpdateMilestoneBody {
     pub name: Option<String>,
     pub description: Option<String>,
+    pub start_date: Option<Option<String>>,
     pub target_date: Option<Option<String>>,
     pub status: Option<String>,
     pub bank_cache: Option<Option<String>>,
@@ -437,6 +442,9 @@ pub async fn update_milestone(
     if let Some(d) = body.description {
         m.description = d;
     }
+    if let Some(sd) = body.start_date {
+        m.start_date = sd.filter(|s| !s.trim().is_empty());
+    }
     if let Some(td) = body.target_date {
         m.target_date = td.filter(|s| !s.trim().is_empty());
     }
@@ -454,10 +462,11 @@ pub async fn update_milestone(
     }
     m.updated_at = now_iso();
     sqlx::query(
-        "UPDATE milestones SET name = ?, description = ?, target_date = ?, status = ?, bank_cache = ?, bank_repo = ?, bank_version = ?, updated_at = ? WHERE id = ?",
+        "UPDATE milestones SET name = ?, description = ?, start_date = ?, target_date = ?, status = ?, bank_cache = ?, bank_repo = ?, bank_version = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&m.name)
     .bind(&m.description)
+    .bind(&m.start_date)
     .bind(&m.target_date)
     .bind(&m.status)
     .bind(&m.bank_cache)

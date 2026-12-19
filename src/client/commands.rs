@@ -535,3 +535,236 @@ pub async fn run_milestone(api: &ApiClient, cmd: MilestoneCommand, json_out: boo
         }
     }
 }
+
+#[derive(Debug, Subcommand)]
+pub enum WorklogCommand {
+    /// Log time against a ticket (e.g. `1h30m`, `45m`, `2d`)
+    Add {
+        key: String,
+        duration: String,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// List worklogs on a ticket
+    Ls { key: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ComponentCommand {
+    /// List components in a project
+    Ls { project: String },
+    /// Create a project component
+    Create {
+        project: String,
+        name: String,
+        #[arg(long)]
+        lead: Option<String>,
+        #[arg(long, default_value = "component_lead")]
+        mode: String,
+    },
+}
+
+pub fn parse_worklog_minutes(raw: &str) -> Result<i64> {
+    if let Ok(mins) = raw.trim().parse::<i64>() {
+        return Ok(mins);
+    }
+    let dur = humantime::parse_duration(raw.trim())?;
+    Ok(dur.as_secs().div_ceil(60) as i64)
+}
+
+pub async fn run_worklog(api: &ApiClient, cmd: WorklogCommand, json_out: bool) -> Result<()> {
+    match cmd {
+        WorklogCommand::Add {
+            key,
+            duration,
+            note,
+        } => {
+            let minutes = parse_worklog_minutes(&duration)?;
+            let val = api
+                .api_json(
+                    Method::POST,
+                    &["tickets", &key, "worklogs"],
+                    &[],
+                    Some(json!({ "minutes": minutes, "note": note })),
+                )
+                .await?;
+            if json_out {
+                print_json(&val)
+            } else {
+                println!("Logged {minutes}m on {key}");
+                Ok(())
+            }
+        }
+        WorklogCommand::Ls { key } => {
+            let val = api
+                .api_json(Method::GET, &["tickets", &key, "worklogs"], &[], None)
+                .await?;
+            print_json(&val)
+        }
+    }
+}
+
+pub async fn run_component(api: &ApiClient, cmd: ComponentCommand, json_out: bool) -> Result<()> {
+    match cmd {
+        ComponentCommand::Ls { project } => {
+            let val = api
+                .api_json(
+                    Method::GET,
+                    &["projects", &project, "components"],
+                    &[],
+                    None,
+                )
+                .await?;
+            print_json(&val)
+        }
+        ComponentCommand::Create {
+            project,
+            name,
+            lead,
+            mode,
+        } => {
+            let val = api
+                .api_json(
+                    Method::POST,
+                    &["projects", &project, "components"],
+                    &[],
+                    Some(json!({
+                        "name": name,
+                        "lead": lead,
+                        "default_assignee_mode": mode,
+                    })),
+                )
+                .await?;
+            if json_out {
+                print_json(&val)
+            } else {
+                println!("Created component {} in {project}", val["name"]);
+                Ok(())
+            }
+        }
+    }
+}
+
+pub async fn run_watch(api: &ApiClient, key: String, unwatch: bool) -> Result<()> {
+    if unwatch {
+        let val = api
+            .api_json(
+                Method::DELETE,
+                &["tickets", &key, "watchers", "@me"],
+                &[],
+                None,
+            )
+            .await?;
+        print_json(&val)
+    } else {
+        let val = api
+            .api_json(
+                Method::POST,
+                &["tickets", &key, "watchers"],
+                &[],
+                Some(json!({})),
+            )
+            .await?;
+        print_json(&val)
+    }
+}
+
+pub async fn run_clone(api: &ApiClient, key: String, subtasks: bool) -> Result<()> {
+    let val = api
+        .api_json(
+            Method::POST,
+            &["tickets", &key, "clone"],
+            &[],
+            Some(json!({ "include_subtasks": subtasks })),
+        )
+        .await?;
+    print_json(&val)
+}
+
+pub async fn run_move_project(api: &ApiClient, key: String, target_project: String) -> Result<()> {
+    let val = api
+        .api_json(
+            Method::POST,
+            &["tickets", &key, "move-project"],
+            &[],
+            Some(json!({ "target_project": target_project })),
+        )
+        .await?;
+    print_json(&val)
+}
+
+pub async fn run_report(api: &ApiClient, project: String, kind: String) -> Result<()> {
+    let val = api
+        .api_json(
+            Method::GET,
+            &["projects", &project, "reports", &kind],
+            &[],
+            None,
+        )
+        .await?;
+    print_json(&val)
+}
+
+pub async fn run_import(
+    api: &ApiClient,
+    project: String,
+    file: std::path::PathBuf,
+    format: String,
+) -> Result<()> {
+    let raw = std::fs::read_to_string(&file)?;
+    let payload: Value = if format.eq_ignore_ascii_case("csv") {
+        Value::String(raw)
+    } else {
+        serde_json::from_str(&raw)?
+    };
+    let val = api
+        .api_json(
+            Method::POST,
+            &["projects", &project, "import"],
+            &[],
+            Some(json!({ "format": format, "payload": payload })),
+        )
+        .await?;
+    print_json(&val)
+}
+
+pub async fn run_export(
+    api: &ApiClient,
+    project: String,
+    format: String,
+    query: Option<String>,
+) -> Result<()> {
+    let mut params: Vec<(&str, &str)> = vec![("format", &format)];
+    if let Some(ref q) = query {
+        params.push(("q", q));
+    }
+    let raw = api
+        .api_text(
+            Method::GET,
+            &["projects", &project, "export"],
+            &params,
+            None,
+        )
+        .await?;
+    print!("{raw}");
+    Ok(())
+}
+
+pub async fn run_attach(api: &ApiClient, key: String, file: std::path::PathBuf) -> Result<()> {
+    let bytes = std::fs::read(&file)?;
+    let name = file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin");
+    let val = api
+        .api_upload_file(&["tickets", &key, "attachments"], name, bytes)
+        .await?;
+    print_json(&val)
+}
+
+pub async fn run_attachments(api: &ApiClient, key: String) -> Result<()> {
+    let val = api
+        .api_json(Method::GET, &["tickets", &key, "attachments"], &[], None)
+        .await?;
+    print_json(&val)
+}

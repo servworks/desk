@@ -12,7 +12,12 @@ use uuid::Uuid;
 
 use crate::{
     db::models::{OutboundWebhook, Project, TicketRow, WorkflowState},
-    domain::{lexorank::rank_between, workflow::extract_ticket_refs},
+    domain::{
+        automation::{AutomationContext, evaluate_rules},
+        lexorank::rank_between,
+        transitions::record_state_transition,
+        workflow::extract_ticket_refs,
+    },
     error::{ApiError, ApiResult},
     server::{
         projects::resolve_project,
@@ -77,6 +82,21 @@ async fn transition_ticket_category(
     .bind(&now)
     .bind(&ticket.id)
     .execute(&state.pool)
+    .await;
+    let from_ws = sqlx::query_as::<_, WorkflowState>("SELECT * FROM workflow_states WHERE id = ?")
+        .bind(&ticket.state_id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten();
+    record_state_transition(
+        &state.pool,
+        &ticket.id,
+        &ticket.project_id,
+        from_ws.as_ref(),
+        &ws,
+        actor,
+    )
     .await;
     state
         .record_activity(
@@ -167,6 +187,18 @@ pub async fn webhook_git(
                         url,
                         "merged",
                         &json!({ "ref": git_ref }),
+                    )
+                    .await;
+                    let _ = evaluate_rules(
+                        &state.pool,
+                        "webhook.git",
+                        &ticket,
+                        &AutomationContext {
+                            repo: Some(repo.clone()),
+                            branch: Some(git_ref.to_owned()),
+                            ci_status: None,
+                        },
+                        0,
                     )
                     .await;
                     linked_tickets.push(ticket.key_text.clone());
@@ -375,6 +407,18 @@ pub async fn webhook_cast(
             run_url,
             status,
             &json!({ "event": event, "sha": sha, "ref": git_ref }),
+        )
+        .await;
+        let _ = evaluate_rules(
+            &state.pool,
+            "webhook.cast",
+            ticket,
+            &AutomationContext {
+                repo: Some(repo.to_owned()),
+                branch: Some(git_ref.to_owned()),
+                ci_status: Some(status.to_owned()),
+            },
+            0,
         )
         .await;
     }

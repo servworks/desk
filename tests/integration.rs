@@ -449,3 +449,600 @@ async fn full_lifecycle_dql_cycles_milestones_and_webhooks() {
     let (st, _) = h.req(Method::GET, "/api/v1/auth/whoami", None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn jira_parity_workflows_automation_reports_rbac_sla_import_export() {
+    let h = TestHarness::new().await;
+
+    // 1. Create two projects (CORE + OPS)
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({ "key": "CORE", "name": "Core Platform" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({ "key": "OPS", "name": "Operations" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 2. Define custom field (select) + component with auto-lead + template + automation rule + SLA policy
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/CORE/fields",
+            Some(json!({
+                "name": "Environment",
+                "field_type": "select",
+                "options": ["dev", "staging", "prod"],
+                "required": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/CORE/components",
+            Some(json!({
+                "name": "storage",
+                "lead": "carol",
+                "default_assignee_mode": "component_lead"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, tpl) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/CORE/templates",
+            Some(json!({
+                "name": "Bug Report",
+                "kind": "bug",
+                "priority": "high",
+                "title_prefix": "[BUG] ",
+                "body_md": "Steps to reproduce:",
+                "labels": ["triaged"],
+                "checklist": ["Confirm repro", "Add test"]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tpl_id = tpl["id"].as_str().unwrap().to_owned();
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/CORE/automations",
+            Some(json!({
+                "name": "Auto-label urgent bugs",
+                "trigger_event": "ticket.created",
+                "condition": { "kind": "bug" },
+                "action_type": "add_label",
+                "action": { "label": "auto-bug" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/CORE/sla-policies",
+            Some(json!({
+                "name": "Bug SLA",
+                "match_dql": "kind:bug",
+                "first_response_mins": 60,
+                "resolution_mins": 240,
+                "pause_categories": ["triage", "canceled"]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 3. Custom field validation rejects missing required field and invalid option
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets",
+            Some(json!({ "project": "CORE", "title": "Missing env" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets",
+            Some(json!({
+                "project": "CORE",
+                "title": "Bad env",
+                "custom_fields": { "environment": "mars" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Create ticket using template + component auto-lead + valid custom field + estimate
+    let (st, t1) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets",
+            Some(json!({
+                "project": "CORE",
+                "title": "Crash on empty WAL",
+                "template_id": tpl_id,
+                "components": ["storage"],
+                "original_estimate_minutes": 120,
+                "custom_fields": { "environment": "prod" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(t1["key_text"], "CORE-1");
+    assert_eq!(t1["title"], "[BUG] Crash on empty WAL");
+    assert_eq!(t1["assignee"], "carol");
+    assert!(
+        t1["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["name"] == "auto-bug")
+    );
+    assert!(t1["sla_status"].is_object());
+
+    // 5. DQL custom field, component, and watcher queries
+    let (st, res) = h
+        .req(
+            Method::GET,
+            "/api/v1/tickets?q=project:CORE+cf.environment:prod+component:storage+watcher:carol",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res.as_array().unwrap().len(), 1);
+
+    // 6. Worklogs decrement remaining_estimate_minutes & comment editing works
+    let (st, wl) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets/CORE-1/worklogs",
+            Some(json!({ "minutes": 45, "note": "Investigated WAL header" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let wl_id = wl["id"].as_str().unwrap().to_owned();
+    let (st, det) = h.req(Method::GET, "/api/v1/tickets/CORE-1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(det["ticket"]["remaining_estimate_minutes"], 75);
+    assert_eq!(det["logged_minutes_total"], 45);
+    let (st, _) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/tickets/CORE-1/worklogs/{wl_id}"),
+            Some(json!({ "minutes": 50 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, cm) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets/CORE-1/comments",
+            Some(json!({ "body_md": "Initial note" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cm_id = cm["id"].as_str().unwrap().to_owned();
+    let (st, edited) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/tickets/CORE-1/comments/{cm_id}"),
+            Some(json!({ "body_md": "Updated note" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(edited["edited"], 1);
+
+    // 7. Workflow transition enforcement: require resolution when moving to Done
+    let (_, pd) = h.req(Method::GET, "/api/v1/projects/CORE", None).await;
+    let states = pd["states"].as_array().unwrap();
+    let todo_id = states.iter().find(|s| s["slug"] == "todo").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let inprog_id = states.iter().find(|s| s["slug"] == "in-progress").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let done_id = states.iter().find(|s| s["slug"] == "done").unwrap()["id"]
+        .as_str()
+        .unwrap();
+
+    let (st, _) = h
+        .req(
+            Method::PATCH,
+            "/api/v1/projects/CORE",
+            Some(json!({ "enforce_transitions": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/CORE/transitions",
+            Some(json!({
+                "from_state_id": todo_id,
+                "to_state_id": inprog_id,
+                "name": "Start Work"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/CORE/transitions",
+            Some(json!({
+                "from_state_id": inprog_id,
+                "to_state_id": done_id,
+                "name": "Resolve",
+                "validators": { "require_fields": ["resolution"] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Direct Todo -> Done blocked
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets/CORE-1/move",
+            Some(json!({ "state": "done" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Todo -> In Progress succeeds
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets/CORE-1/move",
+            Some(json!({ "state": "in-progress" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // In Progress -> Done without resolution blocked, with resolution succeeds
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets/CORE-1/move",
+            Some(json!({ "state": "done" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, done_t) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets/CORE-1/move",
+            Some(json!({ "state": "done", "resolution": "fixed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(done_t["resolution"], "fixed");
+
+    // History DQL query finds ticket that was in-progress
+    let (st, hist) = h
+        .req(
+            Method::GET,
+            "/api/v1/tickets?q=project:CORE+was-state:in-progress+resolution:fixed",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hist.as_array().unwrap().len(), 1);
+
+    // 8. Clone + Cross-Project Move with permanent old-key redirect alias
+    let (st, cloned) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets/CORE-1/clone",
+            Some(json!({ "include_checklist": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(cloned["key_text"], "CORE-2");
+
+    let (st, moved_proj) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets/CORE-2/move-project",
+            Some(json!({ "target_project": "OPS" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(moved_proj["key_text"], "OPS-1");
+
+    // Old key CORE-2 still resolves transparently to OPS-1!
+    let (st, alias_res) = h.req(Method::GET, "/api/v1/tickets/CORE-2", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(alias_res["ticket"]["key_text"], "OPS-1");
+
+    // 9. Restricted security ACL hides ticket from non-allowlisted proxy users
+    let (st, _) = h
+        .req(
+            Method::PATCH,
+            "/api/v1/tickets/OPS-1",
+            Some(json!({ "security_level": "restricted", "security_acl": ["dave"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .req_with_headers(
+            Method::GET,
+            "/api/v1/tickets/OPS-1",
+            &[("x-forwarded-preferred-username", "eve")],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = h
+        .req_with_headers(
+            Method::GET,
+            "/api/v1/tickets/OPS-1",
+            &[("x-forwarded-preferred-username", "dave")],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 10. CSV + Jira JSON Import & CSV Export
+    let (st, imp_csv) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/OPS/import",
+            Some(json!({
+                "format": "csv",
+                "payload": "title,kind,priority,labels\nRotate TLS certs,task,high,infra;tls\n"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(imp_csv["imported_count"], 1);
+
+    let (st, imp_jira) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/OPS/import",
+            Some(json!({
+                "format": "jira",
+                "payload": {
+                    "issues": [{
+                        "fields": {
+                            "summary": "Migrated Jira ticket",
+                            "issuetype": { "name": "Defect" },
+                            "priority": { "name": "Highest" },
+                            "labels": ["migrated"]
+                        }
+                    }]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(imp_jira["imported_count"], 1);
+
+    let (st, exp_csv) = h
+        .req(Method::GET, "/api/v1/projects/OPS/export?format=csv", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(exp_csv.as_str().unwrap().contains("Migrated Jira ticket"));
+
+    // 11. Agile Reports, Dashboards, & Public Intake Form
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/CORE/cycles",
+            Some(json!({
+                "name": "Sprint 1",
+                "starts_at": "2026-12-01",
+                "ends_at": "2026-12-14",
+                "status": "active"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    for rpt in [
+        "burndown",
+        "burnup",
+        "velocity",
+        "cfd",
+        "cycle-time",
+        "created-vs-resolved",
+    ] {
+        let (st, _) = h
+            .req(
+                Method::GET,
+                &format!("/api/v1/projects/CORE/reports/{rpt}"),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "report {rpt} failed");
+    }
+
+    let (st, dash) = h
+        .req(Method::GET, "/api/v1/projects/CORE/dashboard", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(dash["by_category"].is_array());
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/OPS/intake-forms",
+            Some(json!({
+                "slug": "ops-help",
+                "title": "Ops Support",
+                "public_enabled": true,
+                "require_auth": false
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, intake_res) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/intake/ops-help",
+            &[],
+            Some(json!({
+                "title": "Need VPN access",
+                "reporter_name": "guest-user"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(intake_res["state"], "triage");
+}
+
+#[tokio::test]
+async fn migration_0001_to_0002_preserves_existing_data() {
+    use sqlx::{Executor, sqlite::SqliteConnectOptions};
+    use std::str::FromStr;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy-0001.db");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    // Simulate a live v0.1 database running only migration 0001 with populated data
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let raw_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+
+    let sql_0001 = include_str!("../migrations/0001_initial.sql");
+    raw_pool.execute(sql_0001).await.unwrap();
+
+    // Seed _sqlx_migrations for 0001 so sqlx::migrate! runs only 0002 on upgrade
+    raw_pool
+        .execute(
+            "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+                version BIGINT PRIMARY KEY,
+                description TEXT NOT NULL,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                success BOOLEAN NOT NULL,
+                checksum BLOB NOT NULL,
+                execution_time BIGINT NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+    let checksum = {
+        use sha2::{Digest, Sha384};
+        let mut h = Sha384::new();
+        h.update(sql_0001.as_bytes());
+        h.finalize().to_vec()
+    };
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (1, 'initial', 1, ?, 1)",
+    )
+    .bind(checksum)
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+
+    let now = "2026-12-01T00:00:00Z";
+    sqlx::query(
+        "INSERT INTO projects (id, key, name, description, next_issue_number, created_at, updated_at)
+         VALUES ('p1', 'LEG', 'Legacy Project', 'Live v0.1 data', 2, ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workflow_states (id, project_id, slug, name, category, position, color)
+         VALUES ('s1', 'p1', 'todo', 'Todo', 'unstarted', 1, '#999999')",
+    )
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO cycles (id, project_id, number, name, status, starts_at, ends_at, created_at, updated_at)
+         VALUES ('c1', 'p1', 1, 'Legacy Sprint', 'active', '2026-12-01', '2026-12-14', ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO milestones (id, project_id, name, status, created_at, updated_at)
+         VALUES ('m1', 'p1', 'v0.1', 'planned', ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tickets
+         (id, project_id, project_key, number, key_text, kind, title, description_md, state_id,
+          priority, board_rank, reporter, cycle_id, milestone_id, created_at, updated_at)
+         VALUES ('t1', 'p1', 'LEG', 1, 'LEG-1', 'task', 'Keep me alive', 'important body', 's1',
+                 'high', 'n', 'alice', 'c1', 'm1', ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+    raw_pool.close().await;
+
+    // Upgrade via connect_sqlite (runs 0002_jira_parity.sql automatically)
+    let upgraded = connect_sqlite(&DatabaseConfig {
+        url,
+        max_connections: 2,
+    })
+    .await
+    .expect("0001 -> 0002 upgrade must succeed cleanly");
+
+    let (title, sec_level, enforce): (String, String, i64) = sqlx::query_as(
+        "SELECT t.title, t.security_level, p.enforce_transitions
+         FROM tickets t JOIN projects p ON p.id = t.project_id
+         WHERE t.key_text = 'LEG-1'",
+    )
+    .fetch_one(&upgraded)
+    .await
+    .unwrap();
+    assert_eq!(title, "Keep me alive");
+    assert_eq!(sec_level, "default");
+    assert_eq!(enforce, 0);
+
+    // Verify new tables exist and accept writes
+    let tables_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
+         ('workflow_transitions','cycle_snapshots','state_transitions_log','components',
+          'ticket_components','ticket_versions','ticket_key_aliases','project_members',
+          'ticket_security_acl','sla_policies','ticket_sla_state','dashboards',
+          'dashboard_widgets','intake_forms')",
+    )
+    .fetch_one(&upgraded)
+    .await
+    .unwrap();
+    assert_eq!(tables_count, 14);
+}

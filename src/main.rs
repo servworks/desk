@@ -9,9 +9,11 @@ use url::Url;
 use desk::{
     client::{
         commands::{
-            ApiCommand, CycleCommand, MilestoneCommand, ProjectCommand, TicketCommand, run_comment,
-            run_cycle, run_edit_ticket, run_link, run_list_tickets, run_milestone, run_move_ticket,
-            run_new_ticket, run_project, run_start_ticket, run_view_ticket,
+            ApiCommand, ComponentCommand, CycleCommand, MilestoneCommand, ProjectCommand,
+            TicketCommand, WorklogCommand, run_attach, run_attachments, run_clone, run_comment,
+            run_component, run_cycle, run_edit_ticket, run_export, run_import, run_link,
+            run_list_tickets, run_milestone, run_move_project, run_move_ticket, run_new_ticket,
+            run_project, run_report, run_start_ticket, run_view_ticket, run_watch, run_worklog,
         },
         config::default_config_path,
         http::{ApiClient, print_json},
@@ -162,6 +164,45 @@ enum Commands {
     Milestone(MilestoneCommand),
     /// List triage queue for a project
     Triage { project: String },
+    /// Watch a ticket for notifications
+    Watch { key: String },
+    /// Stop watching a ticket
+    Unwatch { key: String },
+    /// Log or list time worked on a ticket
+    #[command(subcommand)]
+    Worklog(WorklogCommand),
+    /// Manage project components
+    #[command(subcommand)]
+    Component(ComponentCommand),
+    /// Clone an existing ticket
+    Clone {
+        key: String,
+        #[arg(long)]
+        subtasks: bool,
+    },
+    /// Move a ticket to another project (retains old-key redirect alias)
+    MoveProject { key: String, target_project: String },
+    /// Fetch agile report JSON (burndown|burnup|velocity|cfd|cycle-time|created-vs-resolved)
+    Report { project: String, kind: String },
+    /// Import tickets from Desk JSON, CSV, or Jira JSON
+    Import {
+        project: String,
+        file: PathBuf,
+        #[arg(long, default_value = "json")]
+        format: String,
+    },
+    /// Export project tickets as CSV or JSON
+    Export {
+        project: String,
+        #[arg(long, default_value = "json")]
+        format: String,
+        #[arg(short, long)]
+        query: Option<String>,
+    },
+    /// Upload a file attachment to a ticket
+    Attach { key: String, file: PathBuf },
+    /// List attachments on a ticket
+    Attachments { key: String },
     /// Inspect API schema
     #[command(subcommand)]
     Api(ApiCommand),
@@ -293,6 +334,28 @@ async fn main() -> Result<()> {
                         .await?;
                     print_json(&val)
                 }
+                Commands::Watch { key } => run_watch(&api, key, false).await,
+                Commands::Unwatch { key } => run_watch(&api, key, true).await,
+                Commands::Worklog(cmd) => run_worklog(&api, cmd, cli.json).await,
+                Commands::Component(cmd) => run_component(&api, cmd, cli.json).await,
+                Commands::Clone { key, subtasks } => run_clone(&api, key, subtasks).await,
+                Commands::MoveProject {
+                    key,
+                    target_project,
+                } => run_move_project(&api, key, target_project).await,
+                Commands::Report { project, kind } => run_report(&api, project, kind).await,
+                Commands::Import {
+                    project,
+                    file,
+                    format,
+                } => run_import(&api, project, file, format).await,
+                Commands::Export {
+                    project,
+                    format,
+                    query,
+                } => run_export(&api, project, format, query).await,
+                Commands::Attach { key, file } => run_attach(&api, key, file).await,
+                Commands::Attachments { key } => run_attachments(&api, key).await,
                 Commands::Api(ApiCommand::Schema) => {
                     let val = api.api_json(Method::GET, &["schema"], &[], None).await?;
                     print_json(&val)

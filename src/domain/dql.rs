@@ -270,7 +270,7 @@ impl Parser {
                 && !val.is_empty()
                 && field
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
             {
                 return Ok(Some(Expr::Predicate {
                     field: field.to_ascii_lowercase(),
@@ -502,8 +502,13 @@ fn push_predicate_sql<'a>(
                 if i > 0 {
                     qb.push(" OR ");
                 }
-                if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("unassigned") {
+                if v.eq_ignore_ascii_case("none")
+                    || v.eq_ignore_ascii_case("unassigned")
+                    || v.eq_ignore_ascii_case("empty")
+                {
                     qb.push("t.assignee IS NULL");
+                } else if v.eq_ignore_ascii_case("not-empty") {
+                    qb.push("t.assignee IS NOT NULL");
                 } else {
                     let target = if *v == "@me" {
                         me.to_owned()
@@ -617,11 +622,122 @@ fn push_predicate_sql<'a>(
             qb.push_bind(ts);
         }
         "due" => {
+            if value.eq_ignore_ascii_case("empty") || value.eq_ignore_ascii_case("none") {
+                qb.push("t.due_at IS NULL");
+            } else if value.eq_ignore_ascii_case("not-empty") {
+                qb.push("t.due_at IS NOT NULL");
+            } else {
+                let ts = parse_relative_or_iso_time(value)?;
+                qb.push("t.due_at IS NOT NULL AND t.due_at ");
+                qb.push(sql_cmp(op));
+                qb.push(" ");
+                qb.push_bind(ts);
+            }
+        }
+        "estimate" => {
+            if value.eq_ignore_ascii_case("empty") || value.eq_ignore_ascii_case("none") {
+                qb.push("t.estimate_points IS NULL");
+            } else if value.eq_ignore_ascii_case("not-empty") {
+                qb.push("t.estimate_points IS NOT NULL");
+            } else {
+                let num: f64 = value
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid estimate number {value:?}"))?;
+                qb.push("t.estimate_points IS NOT NULL AND t.estimate_points ");
+                qb.push(sql_cmp(op));
+                qb.push(" ");
+                qb.push_bind(num);
+            }
+        }
+        "component" | "comp" => {
+            qb.push("(");
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    qb.push(" OR ");
+                }
+                qb.push("EXISTS (SELECT 1 FROM ticket_components tc JOIN components c ON c.id = tc.component_id WHERE tc.ticket_id = t.id AND lower(c.name) = ");
+                qb.push_bind(v.to_ascii_lowercase());
+                qb.push(")");
+            }
+            qb.push(")");
+        }
+        "watcher" => {
+            let target = if value == "@me" {
+                me.to_owned()
+            } else {
+                value.to_owned()
+            };
+            qb.push("EXISTS (SELECT 1 FROM watchers w WHERE w.ticket_id = t.id AND w.user_sub = ");
+            qb.push_bind(target);
+            qb.push(")");
+        }
+        "resolution" => {
+            if value.eq_ignore_ascii_case("empty") || value.eq_ignore_ascii_case("none") {
+                qb.push("t.resolution IS NULL");
+            } else if value.eq_ignore_ascii_case("not-empty") {
+                qb.push("t.resolution IS NOT NULL");
+            } else {
+                qb.push("lower(COALESCE(t.resolution, '')) = ");
+                qb.push_bind(value.to_ascii_lowercase());
+            }
+        }
+        "security" => {
+            qb.push("lower(t.security_level) = ");
+            qb.push_bind(value.to_ascii_lowercase());
+        }
+        "was-state" | "was_state" => {
+            let lower = value.to_ascii_lowercase();
+            qb.push("EXISTS (SELECT 1 FROM state_transitions_log stl WHERE stl.ticket_id = t.id AND (lower(stl.from_slug) = ");
+            qb.push_bind(lower.clone());
+            qb.push(" OR lower(stl.to_slug) = ");
+            qb.push_bind(lower.clone());
+            qb.push(" OR lower(stl.from_category) = ");
+            qb.push_bind(lower.clone());
+            qb.push(" OR lower(stl.to_category) = ");
+            qb.push_bind(lower);
+            qb.push("))");
+        }
+        "changed-after" | "changed_after" => {
             let ts = parse_relative_or_iso_time(value)?;
-            qb.push("t.due_at IS NOT NULL AND t.due_at ");
-            qb.push(sql_cmp(op));
-            qb.push(" ");
+            qb.push("EXISTS (SELECT 1 FROM state_transitions_log stl WHERE stl.ticket_id = t.id AND stl.transitioned_at >= ");
             qb.push_bind(ts);
+            qb.push(")");
+        }
+        "changed-by" | "changed_by" => {
+            let target = if value == "@me" {
+                me.to_owned()
+            } else {
+                value.to_owned()
+            };
+            qb.push("EXISTS (SELECT 1 FROM state_transitions_log stl WHERE stl.ticket_id = t.id AND stl.actor = ");
+            qb.push_bind(target);
+            qb.push(")");
+        }
+        other if other.starts_with("cf.") => {
+            let slug = other.trim_start_matches("cf.").to_owned();
+            if *op == CmpOp::Eq {
+                qb.push("EXISTS (SELECT 1 FROM ticket_custom_values tcv JOIN custom_fields cf ON cf.id = tcv.field_id WHERE tcv.ticket_id = t.id AND cf.slug = ");
+                qb.push_bind(slug);
+                qb.push(" AND lower(trim(tcv.value_json, '\"')) = ");
+                qb.push_bind(value.to_ascii_lowercase());
+                qb.push(")");
+            } else if let Ok(num) = value.parse::<f64>() {
+                qb.push("EXISTS (SELECT 1 FROM ticket_custom_values tcv JOIN custom_fields cf ON cf.id = tcv.field_id WHERE tcv.ticket_id = t.id AND cf.slug = ");
+                qb.push_bind(slug);
+                qb.push(" AND CAST(tcv.value_json AS REAL) ");
+                qb.push(sql_cmp(op));
+                qb.push(" ");
+                qb.push_bind(num);
+                qb.push(")");
+            } else {
+                qb.push("EXISTS (SELECT 1 FROM ticket_custom_values tcv JOIN custom_fields cf ON cf.id = tcv.field_id WHERE tcv.ticket_id = t.id AND cf.slug = ");
+                qb.push_bind(slug);
+                qb.push(" AND trim(tcv.value_json, '\"') ");
+                qb.push(sql_cmp(op));
+                qb.push(" ");
+                qb.push_bind(value.to_owned());
+                qb.push(")");
+            }
         }
         other => bail!("unknown DQL field {other:?}"),
     }

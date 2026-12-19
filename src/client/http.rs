@@ -61,6 +61,80 @@ impl ApiClient {
         query: &[(&str, &str)],
         body: Option<Value>,
     ) -> Result<Value> {
+        let text = self.api_text(method, segments, query, body).await?;
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).with_context(|| format!("decoding JSON from {}", self.base_url))
+    }
+
+    pub async fn api_text(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<String> {
+        let url = self.build_url(segments, query)?;
+        let mut req = self.http.request(method.clone(), url.clone());
+        if let Some(ref tok) = self.token {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("{method} {url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("HTTP {status}: {text}");
+        }
+        Ok(text)
+    }
+
+    pub async fn api_upload_file(
+        &self,
+        segments: &[&str],
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Value> {
+        let url = self.build_url(segments, &[])?;
+        let boundary = format!("desk-boundary-{}", uuid::Uuid::new_v4().simple());
+        let safe_name = filename.replace(['"', '\r', '\n'], "_");
+        let mut body = Vec::with_capacity(bytes.len() + 256);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let mut req = self
+            .http
+            .post(url.clone())
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body);
+        if let Some(ref tok) = self.token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("HTTP {status}: {text}");
+        }
+        serde_json::from_str(&text).with_context(|| format!("decoding JSON from {url}"))
+    }
+
+    fn build_url(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Url> {
         let mut url = self.base_url.clone();
         {
             let mut path = url
@@ -79,26 +153,7 @@ impl ApiClient {
                 pairs.append_pair(k, v);
             }
         }
-        let mut req = self.http.request(method.clone(), url.clone());
-        if let Some(ref tok) = self.token {
-            req = req.bearer_auth(tok);
-        }
-        if let Some(b) = body {
-            req = req.json(&b);
-        }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("{method} {url}"))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            bail!("HTTP {status}: {text}");
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text).with_context(|| format!("decoding JSON from {url}"))
+        Ok(url)
     }
 }
 
