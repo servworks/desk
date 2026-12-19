@@ -105,8 +105,7 @@ pub async fn halo_plugin_discovery(State(state): State<AppState>) -> Json<Value>
             { "id": "work", "label": "Work", "path": "/work" },
             { "id": "plan", "label": "Plan", "path": "/plan" },
             { "id": "insights", "label": "Insights", "path": "/insights" },
-            { "id": "inbox", "label": "Inbox", "path": "/inbox" },
-            { "id": "settings", "label": "Settings", "path": "/settings" }
+            { "id": "inbox", "label": "Inbox", "path": "/inbox" }
         ]
     }))
 }
