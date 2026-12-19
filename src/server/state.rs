@@ -276,6 +276,7 @@ impl AppState {
         let pool = self.pool.clone();
         let http = self.http.clone();
         let storage_dir = self.config.storage.local_dir.clone();
+        let integrations = self.config.integrations.clone();
         let should_git_commit = event.starts_with("ticket.") || event.starts_with("comment.");
         let ev_name = event.to_owned();
         let actor_owned = actor.to_owned();
@@ -297,17 +298,17 @@ impl AppState {
                 } else {
                     format!("desk: {ev_name} {tkey}")
                 };
-                if let Err(err) = crate::domain::git_store::write_project_snapshot_to_git(
+                if let Err(err) = crate::domain::git_store::commit_and_push_project_snapshot(
                     &pool,
                     &storage_dir,
+                    &integrations,
                     &proj,
                     &actor_owned,
                     &msg,
-                    None,
                 )
                 .await
                 {
-                    tracing::warn!(%err, project = %proj.key, "failed to commit refs/desk/state snapshot");
+                    tracing::warn!(%err, project = %proj.key, "failed to commit/push refs/desk/state snapshot");
                 }
             }
             dispatch_outbound_webhooks(pool, http, project_id, ev).await;

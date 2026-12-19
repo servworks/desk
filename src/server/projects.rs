@@ -16,9 +16,9 @@ use crate::{
     },
     domain::{
         git_store::{
-            DEFAULT_GIT_REF, inspect_git_state, normalize_git_repo, project_has_bound_repo,
+            DEFAULT_GIT_REF, commit_and_push_project_snapshot, inspect_git_state,
+            normalize_git_repo, project_has_bound_repo, resolve_project_git_auth,
             sync_project_git_ref, validate_git_ref, validate_storage_mode,
-            write_project_snapshot_to_git,
         },
         workflow::{
             DEFAULT_WORKFLOW_STATES, normalize_project_key, slugify, validate_category,
@@ -93,6 +93,8 @@ pub struct CreateProjectBody {
     #[serde(default)]
     pub git_provider: Option<String>,
     #[serde(default)]
+    pub git_account_id: Option<String>,
+    #[serde(default)]
     pub repo_binding: Option<String>,
     #[serde(default)]
     pub repo_url: Option<String>,
@@ -146,6 +148,7 @@ pub async fn create_project(
         visibility: body.visibility.unwrap_or_else(|| "internal".into()),
         next_issue_number: 1,
         git_provider: repo.git_provider,
+        git_account_id: body.git_account_id.filter(|s| !s.trim().is_empty()),
         repo_binding: Some(repo.repo_binding),
         repo_url: Some(repo.repo_url),
         storage_mode,
@@ -163,8 +166,8 @@ pub async fn create_project(
     sqlx::query(
         concat!(
             "INSERT INTO projects (id, key, name, description, icon, color, visibility, next_issue_number, ",
-            "git_provider, repo_binding, repo_url, storage_mode, git_ref, created_at, updated_at) ",
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)"
+            "git_provider, git_account_id, repo_binding, repo_url, storage_mode, git_ref, created_at, updated_at) ",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)"
         ),
     )
     .bind(&project.id)
@@ -175,6 +178,7 @@ pub async fn create_project(
     .bind(&project.color)
     .bind(&project.visibility)
     .bind(&project.git_provider)
+    .bind(&project.git_account_id)
     .bind(&project.repo_binding)
     .bind(&project.repo_url)
     .bind(&project.storage_mode)
@@ -205,13 +209,13 @@ pub async fn create_project(
     tx.commit().await?;
 
     if project.storage_mode == "git" {
-        let _ = write_project_snapshot_to_git(
+        let _ = commit_and_push_project_snapshot(
             &state.pool,
             &state.config.storage.local_dir,
+            &state.config.integrations,
             &project,
             &principal.sub,
             &format!("desk: init project {}", project.key),
-            None,
         )
         .await;
     }
@@ -321,6 +325,7 @@ pub struct UpdateProjectBody {
     pub color: Option<String>,
     pub visibility: Option<String>,
     pub git_provider: Option<String>,
+    pub git_account_id: Option<Option<String>>,
     pub repo_binding: Option<Option<String>>,
     pub repo_url: Option<Option<String>>,
     pub storage_mode: Option<String>,
@@ -387,6 +392,9 @@ pub async fn update_project(
         project.repo_binding = Some(repo.repo_binding);
         project.repo_url = Some(repo.repo_url);
     }
+    if let Some(ga) = body.git_account_id {
+        project.git_account_id = ga.filter(|s| !s.trim().is_empty());
+    }
     if let Some(sm) = body.storage_mode {
         project.storage_mode =
             validate_storage_mode(&sm).map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -404,7 +412,7 @@ pub async fn update_project(
 
     sqlx::query(concat!(
         "UPDATE projects SET name = ?, description = ?, icon = ?, color = ?, visibility = ?, ",
-        "git_provider = ?, repo_binding = ?, repo_url = ?, storage_mode = ?, git_ref = ?, ",
+        "git_provider = ?, git_account_id = ?, repo_binding = ?, repo_url = ?, storage_mode = ?, git_ref = ?, ",
         "enforce_transitions = ?, archived_at = ?, updated_at = ? WHERE id = ?"
     ))
     .bind(&project.name)
@@ -413,6 +421,7 @@ pub async fn update_project(
     .bind(&project.color)
     .bind(&project.visibility)
     .bind(&project.git_provider)
+    .bind(&project.git_account_id)
     .bind(&project.repo_binding)
     .bind(&project.repo_url)
     .bind(&project.storage_mode)
@@ -425,13 +434,13 @@ pub async fn update_project(
     .await?;
 
     if project.storage_mode == "git" && project_has_bound_repo(&project) {
-        let _ = write_project_snapshot_to_git(
+        let _ = commit_and_push_project_snapshot(
             &state.pool,
             &state.config.storage.local_dir,
+            &state.config.integrations,
             &project,
             &principal.sub,
             &format!("desk: update project {}", project.key),
-            None,
         )
         .await;
     }
@@ -472,17 +481,12 @@ pub async fn sync_project_git(
             project.key, project.git_ref
         )));
     }
-    let token = state
-        .config
-        .integrations
-        .veco
-        .as_ref()
-        .and_then(|v| v.load_token("veco").ok().flatten());
+    let auth = resolve_project_git_auth(&state.pool, &state.config.integrations, &project).await;
     let res = sync_project_git_ref(
         &state.pool,
         &state.config.storage.local_dir,
         &project,
-        token.as_deref().map(|s| s.as_str()),
+        auth.as_ref(),
         &principal.sub,
     )
     .await

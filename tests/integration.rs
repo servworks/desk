@@ -1250,4 +1250,39 @@ async fn git_backed_projects_strict_enforcement_and_orphan_ref_sync() {
     let arr = imported_list.as_array().unwrap();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["title"], "Persist inside orphan ref");
+
+    // 4. Git Accounts CRUD stores token securely without returning plaintext.
+    let (st, acct) = h
+        .req(
+            Method::POST,
+            "/api/v1/integrations/git/accounts",
+            Some(json!({
+                "name": "Veco Prod",
+                "provider": "veco",
+                "base_url": "https://veco.bresilla.com",
+                "username": "desk-bot",
+                "token": "secret-token-1234"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(acct["has_token"], true);
+    assert_eq!(acct["token_hint"], "••••1234");
+    assert!(acct.get("token").is_none());
+    let aid = acct["id"].as_str().unwrap().to_owned();
+
+    let (st, list) = h
+        .req(Method::GET, "/api/v1/integrations/git/accounts", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    let (st, _) = h
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/integrations/git/accounts/{aid}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
 }

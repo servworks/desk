@@ -11,9 +11,15 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    db::models::{OutboundWebhook, Project, TicketRow, WorkflowState},
+    db::models::{
+        GitAccountRow, GitAccountView, OutboundWebhook, Project, TicketRow, WorkflowState,
+    },
     domain::{
         automation::{AutomationContext, evaluate_rules},
+        git_store::{
+            normalize_veco_repo_list, resolve_project_git_auth, sync_project_git_ref,
+            validate_git_provider,
+        },
         lexorank::rank_between,
         transitions::record_state_transition,
         workflow::extract_ticket_refs,
@@ -157,6 +163,27 @@ pub async fn webhook_git(
 
     let mut linked_tickets = Vec::new();
     let mut transitioned = Vec::new();
+
+    // If a push touched `refs/desk/*`, pull remote ticket changes into SQLite.
+    let pushed_ref = payload.get("ref").and_then(Value::as_str).unwrap_or("");
+    if pushed_ref.starts_with("refs/desk/") && !repo.is_empty() {
+        let projects: Vec<Project> = sqlx::query_as(
+            "SELECT * FROM projects WHERE storage_mode = 'git' AND lower(repo_binding) = lower(?)",
+        )
+        .bind(&repo)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default();
+        for proj in projects {
+            let pool = state.pool.clone();
+            let dir = state.config.storage.local_dir.clone();
+            let ints = state.config.integrations.clone();
+            tokio::spawn(async move {
+                let auth = resolve_project_git_auth(&pool, &ints, &proj).await;
+                let _ = sync_project_git_ref(&pool, &dir, &proj, auth.as_ref(), "webhook").await;
+            });
+        }
+    }
 
     // Handle push commits.
     if let Some(commits) = payload.get("commits").and_then(Value::as_array) {
@@ -689,6 +716,8 @@ pub struct GitReposQuery {
     #[serde(default = "default_veco_provider")]
     pub provider: String,
     #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
     pub q: String,
 }
 
@@ -696,42 +725,87 @@ fn default_veco_provider() -> String {
     "veco".into()
 }
 
-/// Lists available Git repositories from configured forges (starting with Veco) for project binding.
-pub async fn list_git_repos(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(q): Query<GitReposQuery>,
-) -> ApiResult<Json<Value>> {
-    let _principal = state.authenticate(&headers, Some(peer)).await?;
-    let provider = q.provider.trim().to_ascii_lowercase();
-    if provider != "veco" {
-        return Ok(Json(json!({
-            "provider": provider,
-            "configured": false,
-            "repos": [],
-        })));
+fn normalize_forge_repos(provider: &str, base: &str, raw: Value) -> Vec<Value> {
+    if provider == "veco" {
+        return normalize_veco_repo_list(base, raw);
     }
-    let Some(veco_cfg) = state.config.integrations.veco.as_ref() else {
-        return Ok(Json(json!({
-            "provider": "veco",
-            "configured": false,
-            "repos": [],
-        })));
+    let arr = raw
+        .as_array()
+        .cloned()
+        .or_else(|| raw.get("items").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    arr.into_iter()
+        .filter_map(|item| {
+            let full_name = item
+                .get("full_name")
+                .or_else(|| item.get("path_with_namespace"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let clone_url = item
+                .get("clone_url")
+                .or_else(|| item.get("http_url_to_repo"))
+                .or_else(|| item.get("html_url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{base}/{full_name}.git"));
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| full_name.rsplit('/').next().unwrap_or(&full_name));
+            let owner = full_name.split('/').next().unwrap_or("");
+            Some(json!({
+                "provider": provider,
+                "full_name": full_name,
+                "owner": owner,
+                "name": name,
+                "clone_url": clone_url,
+                "default_branch": item.get("default_branch").and_then(Value::as_str).unwrap_or("main"),
+                "description": item.get("description").and_then(Value::as_str).unwrap_or(""),
+                "private": item.get("private").and_then(Value::as_bool).unwrap_or(false),
+            }))
+        })
+        .collect()
+}
+
+async fn fetch_repos_for_provider(
+    http: &reqwest::Client,
+    provider: &str,
+    base: &str,
+    token: Option<&str>,
+) -> ApiResult<Vec<Value>> {
+    let base_clean = base.trim().trim_end_matches('/');
+    let url = match provider {
+        "veco" => format!("{base_clean}/api/v1/veco/repos"),
+        "github" => {
+            if base_clean.contains("api.github.com") {
+                format!("{base_clean}/user/repos?per_page=100&sort=updated")
+            } else {
+                "https://api.github.com/user/repos?per_page=100&sort=updated".to_owned()
+            }
+        }
+        "gitlab" => format!("{base_clean}/api/v4/projects?membership=true&per_page=100"),
+        "gitea" => format!("{base_clean}/api/v1/user/repos?limit=100"),
+        _ => return Ok(Vec::new()),
     };
-    let base = veco_cfg.url.trim().trim_end_matches('/');
-    let url = format!("{base}/api/v1/veco/repos");
-    let mut req = state.http.get(&url);
-    if let Ok(Some(tok)) = veco_cfg.load_token("veco") {
-        req = req.bearer_auth(tok.as_str());
+    let mut req = http.get(&url).header("user-agent", "servworks-desk");
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        req = match provider {
+            "gitlab" => req.header("PRIVATE-TOKEN", tok),
+            "gitea" => req.header("Authorization", format!("token {tok}")),
+            _ => req.bearer_auth(tok),
+        };
     }
     let resp = req
         .send()
         .await
-        .map_err(|e| ApiError::Unavailable(format!("veco repo discovery failed: {e}")))?;
+        .map_err(|e| ApiError::Unavailable(format!("{provider} repo discovery failed: {e}")))?;
     if !resp.status().is_success() {
         return Err(ApiError::Unavailable(format!(
-            "veco returned HTTP {}",
+            "{provider} returned HTTP {}",
             resp.status()
         )));
     }
@@ -739,8 +813,73 @@ pub async fn list_git_repos(
         .json()
         .await
         .map_err(|e| ApiError::Internal(e.into()))?;
+    Ok(normalize_forge_repos(provider, base_clean, raw))
+}
+
+/// Lists available Git repositories from configured forges or saved Git accounts.
+pub async fn list_git_repos(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<GitReposQuery>,
+) -> ApiResult<Json<Value>> {
+    let _principal = state.authenticate(&headers, Some(peer)).await?;
+    let mut provider = q.provider.trim().to_ascii_lowercase();
+
+    let account: Option<GitAccountRow> = if let Some(ref aid) = q.account_id
+        && !aid.trim().is_empty()
+    {
+        sqlx::query_as("SELECT * FROM git_accounts WHERE id = ?")
+            .bind(aid.trim())
+            .fetch_optional(&state.pool)
+            .await?
+    } else {
+        sqlx::query_as(
+            "SELECT * FROM git_accounts WHERE provider = ? ORDER BY updated_at DESC LIMIT 1",
+        )
+        .bind(&provider)
+        .fetch_optional(&state.pool)
+        .await?
+    };
+
+    let (base, token_owned, auth_configured): (String, Option<String>, bool) =
+        if let Some(acct) = account {
+            provider = acct.provider.clone();
+            let has_tok = !acct.token.trim().is_empty();
+            (
+                acct.base_url,
+                if has_tok { Some(acct.token) } else { None },
+                has_tok,
+            )
+        } else if provider == "veco" {
+            let Some(veco_cfg) = state.config.integrations.veco.as_ref() else {
+                return Ok(Json(json!({
+                    "provider": "veco",
+                    "configured": false,
+                    "auth_configured": false,
+                    "repos": [],
+                })));
+            };
+            let tok = veco_cfg
+                .load_token("veco")
+                .ok()
+                .flatten()
+                .map(|z| z.as_str().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let has_tok = tok.is_some();
+            (veco_cfg.url.clone(), tok, has_tok)
+        } else {
+            return Ok(Json(json!({
+                "provider": provider,
+                "configured": false,
+                "auth_configured": false,
+                "repos": [],
+            })));
+        };
+
+    let mut repos =
+        fetch_repos_for_provider(&state.http, &provider, &base, token_owned.as_deref()).await?;
     let needle = q.q.trim().to_ascii_lowercase();
-    let mut repos = crate::domain::git_store::normalize_veco_repo_list(base, raw);
     if !needle.is_empty() {
         repos.retain(|r| {
             r["full_name"]
@@ -756,10 +895,163 @@ pub async fn list_git_repos(
         });
     }
     Ok(Json(json!({
-        "provider": "veco",
+        "provider": provider,
         "configured": true,
-        "base_url": base,
+        "auth_configured": auth_configured,
+        "base_url": base.trim().trim_end_matches('/'),
         "repos": repos,
+    })))
+}
+
+// --- Git Accounts (forge credentials stored in SQLite) ---
+
+pub async fn list_git_accounts(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<GitAccountView>>> {
+    let _principal = state.authenticate(&headers, Some(peer)).await?;
+    let rows: Vec<GitAccountRow> =
+        sqlx::query_as("SELECT * FROM git_accounts ORDER BY provider ASC, name ASC")
+            .fetch_all(&state.pool)
+            .await?;
+    Ok(Json(rows.into_iter().map(GitAccountView::from).collect()))
+}
+
+#[derive(Deserialize)]
+pub struct CreateGitAccountBody {
+    pub name: String,
+    #[serde(default = "default_veco_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub token: String,
+}
+
+pub async fn create_git_account(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<CreateGitAccountBody>,
+) -> ApiResult<(StatusCode, Json<GitAccountView>)> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    principal.require_admin()?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::BadRequest("account name is required".into()));
+    }
+    let provider =
+        validate_git_provider(&body.provider).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let default_base = match provider.as_str() {
+        "veco" => state
+            .config
+            .integrations
+            .veco
+            .as_ref()
+            .map(|v| v.url.clone())
+            .unwrap_or_else(|| "https://veco.bresilla.com".into()),
+        "github" => "https://github.com".into(),
+        "gitlab" => "https://gitlab.com".into(),
+        _ => String::new(),
+    };
+    let base_url = body
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(default_base);
+    if base_url.is_empty() {
+        return Err(ApiError::BadRequest("base_url is required".into()));
+    }
+    let parsed = url::Url::parse(&base_url)
+        .map_err(|e| ApiError::BadRequest(format!("invalid base_url: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::BadRequest(
+            "base_url must use http or https".into(),
+        ));
+    }
+    let now = now_iso();
+    let row = GitAccountRow {
+        id: Uuid::now_v7().to_string(),
+        name: name.to_owned(),
+        provider,
+        base_url: base_url.trim_end_matches('/').to_owned(),
+        username: body.username.trim().to_owned(),
+        token: body.token.trim().to_owned(),
+        created_by: principal.sub,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    sqlx::query(concat!(
+        "INSERT INTO git_accounts (id, name, provider, base_url, username, token, created_by, created_at, updated_at) ",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ))
+    .bind(&row.id)
+    .bind(&row.name)
+    .bind(&row.provider)
+    .bind(&row.base_url)
+    .bind(&row.username)
+    .bind(&row.token)
+    .bind(&row.created_by)
+    .bind(&row.created_at)
+    .bind(&row.updated_at)
+    .execute(&state.pool)
+    .await?;
+    Ok((StatusCode::CREATED, Json(GitAccountView::from(row))))
+}
+
+pub async fn delete_git_account(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    principal.require_admin()?;
+    let _ = sqlx::query("UPDATE projects SET git_account_id = NULL WHERE git_account_id = ?")
+        .bind(&id)
+        .execute(&state.pool)
+        .await;
+    sqlx::query("DELETE FROM git_accounts WHERE id = ?")
+        .bind(&id)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(json!({ "deleted": id })))
+}
+
+pub async fn test_git_account(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    principal.require_admin()?;
+    let acct: GitAccountRow = sqlx::query_as("SELECT * FROM git_accounts WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("git account not found".into()))?;
+    let repos = fetch_repos_for_provider(
+        &state.http,
+        &acct.provider,
+        &acct.base_url,
+        if acct.token.trim().is_empty() {
+            None
+        } else {
+            Some(acct.token.as_str())
+        },
+    )
+    .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "provider": acct.provider,
+        "base_url": acct.base_url,
+        "repo_count": repos.len(),
     })))
 }
 

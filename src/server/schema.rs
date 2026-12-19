@@ -77,6 +77,9 @@ pub fn openapi_document() -> Value {
             "/api/v1/webhooks/cast": { "post": { "summary": "Inbound Cast CI webhook" } },
             "/api/v1/webhooks/outbound": { "get": { "summary": "List outbound webhooks" }, "post": { "summary": "Create outbound webhook" } },
             "/api/v1/integrations/git/repos": { "get": { "summary": "Discover Git repositories from Veco or configured forges" } },
+            "/api/v1/integrations/git/accounts": { "get": { "summary": "List saved Git forge accounts (tokens redacted)" }, "post": { "summary": "Add a Git forge account/token" } },
+            "/api/v1/integrations/git/accounts/{id}": { "delete": { "summary": "Delete a saved Git forge account" } },
+            "/api/v1/integrations/git/accounts/{id}/test": { "post": { "summary": "Test connectivity for a saved Git forge account" } },
             "/api/v1/integrations/veco/import-issue": { "post": { "summary": "Import/link a veco Radicle issue onto a desk project" } },
             "/api/v1/integrations/bank/versions": { "get": { "summary": "Query Bank release versions for milestone linking" } }
         }

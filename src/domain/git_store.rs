@@ -1,9 +1,10 @@
 //! Git repository binding validation and orphan-ref (`refs/desk/state`) bare Git storage engine.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex as StdMutex, OnceLock},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -15,12 +16,27 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
-    db::models::{CommentRow, Cycle, Label, Milestone, Project, TicketRow, WorkflowState},
+    config::IntegrationsConfig,
+    db::models::{
+        CommentRow, Cycle, GitAccountRow, Label, Milestone, Project, TicketRow, WorkflowState,
+    },
     domain::lexorank::rank_between,
     server::state::now_iso,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 pub const DEFAULT_GIT_REF: &str = "refs/desk/state";
+
+fn project_git_lock(project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(project_id.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedGitRepo {
@@ -807,14 +823,144 @@ async fn import_tickets_from_git_ref(
     Ok(imported)
 }
 
+/// Resolved HTTP credential for authenticating against a Git remote.
+#[derive(Debug, Clone)]
+pub struct ResolvedGitAuth {
+    pub provider: String,
+    pub username: String,
+    pub token: String,
+}
+
+impl ResolvedGitAuth {
+    /// Formats the `Authorization` header suitable for Smart HTTP Git transport.
+    pub fn git_http_header(&self) -> String {
+        if self.provider == "veco" {
+            format!("Authorization: Bearer {}", self.token)
+        } else {
+            let user = if self.username.trim().is_empty() {
+                "x-access-token"
+            } else {
+                self.username.trim()
+            };
+            let creds = BASE64.encode(format!("{user}:{}", self.token));
+            format!("Authorization: Basic {creds}")
+        }
+    }
+}
+
+/// Resolves the Git credential for a project: explicit `git_account_id`, provider account, or server `integrations.veco.token-file`.
+pub async fn resolve_project_git_auth(
+    pool: &SqlitePool,
+    integrations: &IntegrationsConfig,
+    project: &Project,
+) -> Option<ResolvedGitAuth> {
+    if let Some(ref acct_id) = project.git_account_id
+        && let Ok(Some(acct)) =
+            sqlx::query_as::<_, GitAccountRow>("SELECT * FROM git_accounts WHERE id = ?")
+                .bind(acct_id)
+                .fetch_optional(pool)
+                .await
+        && !acct.token.trim().is_empty()
+    {
+        return Some(ResolvedGitAuth {
+            provider: acct.provider,
+            username: acct.username,
+            token: acct.token.trim().to_owned(),
+        });
+    }
+    if let Ok(Some(acct)) = sqlx::query_as::<_, GitAccountRow>(
+        "SELECT * FROM git_accounts WHERE provider = ? AND token != '' ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(&project.git_provider)
+    .fetch_optional(pool)
+    .await
+    {
+        return Some(ResolvedGitAuth {
+            provider: acct.provider,
+            username: acct.username,
+            token: acct.token.trim().to_owned(),
+        });
+    }
+    if project.git_provider == "veco"
+        && let Some(tok) = integrations
+            .veco
+            .as_ref()
+            .and_then(|v| v.load_token("veco").ok().flatten())
+        && !tok.trim().is_empty()
+    {
+        return Some(ResolvedGitAuth {
+            provider: "veco".into(),
+            username: String::new(),
+            token: tok.trim().to_owned(),
+        });
+    }
+    None
+}
+
+/// Commits the current SQLite snapshot to `refs/desk/*` and pushes to the remote if configured.
+pub async fn commit_and_push_project_snapshot(
+    pool: &SqlitePool,
+    local_storage_dir: &Path,
+    integrations: &IntegrationsConfig,
+    project: &Project,
+    actor: &str,
+    message: &str,
+) -> Result<(String, bool, Option<String>)> {
+    let lock = project_git_lock(&project.id);
+    let _guard = lock.lock().await;
+    let git_ref = validate_git_ref(&project.git_ref)?;
+    let (commit_sha, _) =
+        write_project_snapshot_to_git(pool, local_storage_dir, project, actor, message, None)
+            .await?;
+    let Some(remote_url) = project
+        .repo_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok((commit_sha, false, Some("no repo_url bound".into())));
+    };
+    let git_dir = project_bare_repo_dir(local_storage_dir, &project.id);
+    let auth = resolve_project_git_auth(pool, integrations, project).await;
+    let auth_header = auth
+        .as_ref()
+        .filter(|_| remote_url.starts_with("http://") || remote_url.starts_with("https://"))
+        .map(ResolvedGitAuth::git_http_header);
+    let push_spec = format!("{git_ref}:{git_ref}");
+    let (pushed, push_note) = match run_git(
+        &git_dir,
+        &["push", remote_url, &push_spec],
+        None,
+        auth_header.as_deref(),
+    )
+    .await
+    {
+        Ok(_) => (true, None),
+        Err(err) => (false, Some(err.to_string())),
+    };
+    let synced_at = now_iso();
+    let _ = sqlx::query(
+        "UPDATE projects SET last_git_sync_at = ?, last_git_sync_sha = ?, last_git_sync_error = ? WHERE id = ?",
+    )
+    .bind(&synced_at)
+    .bind(&commit_sha)
+    .bind(&push_note)
+    .bind(&project.id)
+    .execute(pool)
+    .await;
+    Ok((commit_sha, pushed, push_note))
+}
+
 /// Fetches remote `refs/desk/*`, merges into SQLite, commits updated snapshot, and pushes back.
 pub async fn sync_project_git_ref(
     pool: &SqlitePool,
     local_storage_dir: &Path,
     project: &Project,
-    bearer_token: Option<&str>,
+    auth: Option<&ResolvedGitAuth>,
     actor: &str,
 ) -> Result<GitSyncResult> {
+    let lock = project_git_lock(&project.id);
+    let _guard = lock.lock().await;
     let git_ref = validate_git_ref(&project.git_ref)?;
     let remote_url = project
         .repo_url
@@ -825,11 +971,10 @@ pub async fn sync_project_git_ref(
     let git_dir = project_bare_repo_dir(local_storage_dir, &project.id);
     ensure_bare_repo(&git_dir).await?;
 
-    let auth_header = bearer_token
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
+    let auth_header = auth
+        .filter(|a| !a.token.trim().is_empty())
         .filter(|_| remote_url.starts_with("http://") || remote_url.starts_with("https://"))
-        .map(|t| format!("Authorization: Bearer {t}"));
+        .map(ResolvedGitAuth::git_http_header);
 
     let remote_tracking_ref = "refs/desk/remote-head";
     let fetch_spec = format!("+{git_ref}:{remote_tracking_ref}");

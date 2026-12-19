@@ -13,6 +13,7 @@ pub struct Project {
     pub visibility: String,
     pub next_issue_number: i64,
     pub git_provider: String,
+    pub git_account_id: Option<String>,
     pub repo_binding: Option<String>,
     pub repo_url: Option<String>,
     pub storage_mode: String,
@@ -24,6 +25,59 @@ pub struct Project {
     pub archived_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct GitAccountRow {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub base_url: String,
+    pub username: String,
+    pub token: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitAccountView {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub base_url: String,
+    pub username: String,
+    pub has_token: bool,
+    pub token_hint: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<GitAccountRow> for GitAccountView {
+    fn from(r: GitAccountRow) -> Self {
+        let trimmed = r.token.trim();
+        let has_token = !trimmed.is_empty();
+        let token_hint = if trimmed.len() >= 4 {
+            format!("••••{}", &trimmed[trimmed.len() - 4..])
+        } else if has_token {
+            "••••".into()
+        } else {
+            String::new()
+        };
+        Self {
+            id: r.id,
+            name: r.name,
+            provider: r.provider,
+            base_url: r.base_url,
+            username: r.username,
+            has_token,
+            token_hint,
+            created_by: r.created_by,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

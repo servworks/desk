@@ -317,6 +317,18 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/integrations/git/repos", get(integrations::list_git_repos))
         .route(
+            "/integrations/git/accounts",
+            get(integrations::list_git_accounts).post(integrations::create_git_account),
+        )
+        .route(
+            "/integrations/git/accounts/{id}",
+            delete(integrations::delete_git_account),
+        )
+        .route(
+            "/integrations/git/accounts/{id}/test",
+            post(integrations::test_git_account),
+        )
+        .route(
             "/integrations/veco/import-issue",
             post(integrations::import_veco_issue),
         )
