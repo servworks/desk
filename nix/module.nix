@@ -61,6 +61,7 @@ let
       backupS3 = (effectiveSettings.backup or { }).s3 or { };
       webhooks = effectiveSettings.webhooks or { };
       integrations = effectiveSettings.integrations or { };
+      gitCfg = integrations.git or { };
       veco = integrations.veco or { };
       cast = integrations.cast or { };
       bank = integrations.bank or { };
@@ -102,7 +103,15 @@ let
       "git-secret-file"
       "cast-secret-file"
     ])
-    ++ (pick veco [ "token-file" ])
+    ++ (pick gitCfg [
+      "ssh-key-file"
+      "ssh_key_file"
+    ])
+    ++ (pick veco [
+      "token-file"
+      "ssh-key-file"
+      "ssh_key_file"
+    ])
     ++ (pick cast [ "token-file" ])
     ++ (pick bank [ "token-file" ]);
 

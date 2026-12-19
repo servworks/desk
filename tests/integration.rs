@@ -1251,36 +1251,79 @@ async fn git_backed_projects_strict_enforcement_and_orphan_ref_sync() {
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["title"], "Persist inside orphan ref");
 
-    // 4. Git Accounts CRUD stores token securely without returning plaintext.
+    // 4. Git Accounts CRUD supports both token and auto-generated SSH keys without leaking secrets.
+    let (st, ssh_info) = h
+        .req(Method::GET, "/api/v1/integrations/git/ssh-key", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ssh_info["configured"], false);
+
     let (st, acct) = h
         .req(
             Method::POST,
             "/api/v1/integrations/git/accounts",
             Some(json!({
-                "name": "Veco Prod",
+                "name": "Veco Token",
                 "provider": "veco",
                 "base_url": "https://veco.bresilla.com",
                 "username": "desk-bot",
+                "auth_mode": "token",
                 "token": "secret-token-1234"
             })),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(acct["auth_mode"], "token");
     assert_eq!(acct["has_token"], true);
+    assert_eq!(acct["has_ssh_key"], false);
     assert_eq!(acct["token_hint"], "••••1234");
     assert!(acct.get("token").is_none());
     let aid = acct["id"].as_str().unwrap().to_owned();
+
+    let (st, ssh_acct) = h
+        .req(
+            Method::POST,
+            "/api/v1/integrations/git/accounts",
+            Some(json!({
+                "name": "Veco SSH",
+                "provider": "veco",
+                "base_url": "https://veco.bresilla.com",
+                "username": "git",
+                "auth_mode": "ssh",
+                "generate_ssh_key": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "ssh account failed: {ssh_acct}");
+    assert_eq!(ssh_acct["auth_mode"], "ssh");
+    assert_eq!(ssh_acct["has_ssh_key"], true);
+    assert!(
+        ssh_acct["ssh_public_key"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("ssh-ed25519 ")
+    );
+    assert!(ssh_acct.get("ssh_private_key").is_none());
+    let sid = ssh_acct["id"].as_str().unwrap().to_owned();
 
     let (st, list) = h
         .req(Method::GET, "/api/v1/integrations/git/accounts", None)
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list.as_array().unwrap().len(), 2);
 
     let (st, _) = h
         .req(
             Method::DELETE,
             &format!("/api/v1/integrations/git/accounts/{aid}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/integrations/git/accounts/{sid}"),
             None,
         )
         .await;

@@ -35,6 +35,10 @@ pub struct GitAccountRow {
     pub base_url: String,
     pub username: String,
     pub token: String,
+    pub auth_mode: String,
+    pub ssh_private_key: String,
+    pub ssh_public_key: String,
+    pub ssh_port: Option<i64>,
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
@@ -47,8 +51,12 @@ pub struct GitAccountView {
     pub provider: String,
     pub base_url: String,
     pub username: String,
+    pub auth_mode: String,
     pub has_token: bool,
     pub token_hint: String,
+    pub has_ssh_key: bool,
+    pub ssh_public_key: String,
+    pub ssh_port: Option<i64>,
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
@@ -65,14 +73,23 @@ impl From<GitAccountRow> for GitAccountView {
         } else {
             String::new()
         };
+        let has_ssh_key = !r.ssh_private_key.trim().is_empty();
         Self {
             id: r.id,
             name: r.name,
             provider: r.provider,
             base_url: r.base_url,
             username: r.username,
+            auth_mode: if r.auth_mode.trim().is_empty() {
+                "token".into()
+            } else {
+                r.auth_mode
+            },
             has_token,
             token_hint,
+            has_ssh_key,
+            ssh_public_key: r.ssh_public_key,
+            ssh_port: r.ssh_port,
             created_by: r.created_by,
             created_at: r.created_at,
             updated_at: r.updated_at,

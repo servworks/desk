@@ -2,15 +2,18 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex as StdMutex, OnceLock},
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use oath::config::resolve_credential_path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
+use tempfile::NamedTempFile;
 use tokio::{io::AsyncWriteExt, process::Command};
 use url::Url;
 use uuid::Uuid;
@@ -308,10 +311,23 @@ async fn run_git(
     stdin_bytes: Option<&[u8]>,
     extra_header: Option<&str>,
 ) -> Result<String> {
+    run_git_with_transport(git_dir, args, stdin_bytes, extra_header, None).await
+}
+
+async fn run_git_with_transport(
+    git_dir: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    extra_header: Option<&str>,
+    ssh_command: Option<&str>,
+) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir").arg(git_dir);
     if let Some(hdr) = extra_header {
         cmd.arg("-c").arg(format!("http.extraHeader={hdr}"));
+    }
+    if let Some(ssh_cmd) = ssh_command {
+        cmd.env("GIT_SSH_COMMAND", ssh_cmd);
     }
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -823,32 +839,467 @@ async fn import_tickets_from_git_ref(
     Ok(imported)
 }
 
-/// Resolved HTTP credential for authenticating against a Git remote.
+pub fn validate_auth_mode(raw: &str) -> Result<String> {
+    let mode = raw.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "" | "token" => Ok("token".into()),
+        "ssh" => Ok("ssh".into()),
+        "both" => Ok("both".into()),
+        _ => bail!("unsupported auth_mode {raw:?}; expected token, ssh, or both"),
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn write_ephemeral_ssh_key(pem: &str) -> Result<NamedTempFile> {
+    let mut f = NamedTempFile::new().context("creating temporary SSH key file")?;
+    std::fs::set_permissions(f.path(), std::fs::Permissions::from_mode(0o600))
+        .context("setting 0600 permissions on temporary SSH key")?;
+    let mut normalized = pem.replace("\r\n", "\n");
+    if !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    std::io::Write::write_all(&mut f, normalized.as_bytes())
+        .context("writing temporary SSH key")?;
+    Ok(f)
+}
+
+/// Generates a fresh Ed25519 SSH keypair `(private_pem, public_openssh)` using `ssh-keygen`.
+pub async fn generate_ed25519_keypair(comment: &str) -> Result<(String, String)> {
+    let tmp = tempfile::tempdir().context("creating temp dir for ssh-keygen")?;
+    let key_path = tmp.path().join("id_ed25519");
+    let safe_comment = if comment.trim().is_empty() {
+        "desk@servworks"
+    } else {
+        comment.trim()
+    };
+    let out = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", safe_comment, "-f"])
+        .arg(&key_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("spawning ssh-keygen")?;
+    ensure!(
+        out.status.success(),
+        "ssh-keygen failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let priv_pem = tokio::fs::read_to_string(&key_path)
+        .await
+        .context("reading generated SSH private key")?;
+    let pub_key = tokio::fs::read_to_string(key_path.with_extension("pub"))
+        .await
+        .context("reading generated SSH public key")?
+        .trim()
+        .to_owned();
+    Ok((priv_pem, pub_key))
+}
+
+/// Validates a private key PEM and derives its OpenSSH public key line via `ssh-keygen -y`.
+pub async fn derive_ssh_public_key(private_pem: &str) -> Result<String> {
+    let tmp = write_ephemeral_ssh_key(private_pem)?;
+    let out = Command::new("ssh-keygen")
+        .args(["-y", "-f"])
+        .arg(tmp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("spawning ssh-keygen -y")?;
+    ensure!(
+        out.status.success(),
+        "invalid SSH private key: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Reads or derives the OpenSSH public key and SHA256 fingerprint for a key file on disk.
+pub async fn inspect_ssh_key_file(path: &Path) -> Result<(String, String)> {
+    let resolved = resolve_credential_path(path);
+    ensure!(
+        resolved.exists(),
+        "SSH key file not found: {}",
+        resolved.display()
+    );
+    let pub_sidecar = PathBuf::from(format!("{}.pub", resolved.display()));
+    let pub_key = if pub_sidecar.exists() {
+        tokio::fs::read_to_string(&pub_sidecar)
+            .await
+            .context("reading SSH .pub file")?
+            .trim()
+            .to_owned()
+    } else {
+        let out = Command::new("ssh-keygen")
+            .args(["-y", "-f"])
+            .arg(&resolved)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .context("spawning ssh-keygen -y")?;
+        ensure!(
+            out.status.success(),
+            "ssh-keygen -y failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let mut fp_tmp = NamedTempFile::new().context("creating temp pubkey file")?;
+    std::io::Write::write_all(&mut fp_tmp, format!("{pub_key}\n").as_bytes())?;
+    let fp_out = Command::new("ssh-keygen")
+        .args(["-l", "-f"])
+        .arg(fp_tmp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .ok();
+    let fingerprint = fp_out
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    Ok((pub_key, fingerprint))
+}
+
+/// Resolves the server-level default SSH key file from `integrations.veco` or `integrations.git`.
+pub fn resolve_server_ssh_key(
+    integrations: &IntegrationsConfig,
+    provider: Option<&str>,
+) -> Option<(PathBuf, String, Option<u16>)> {
+    if matches!(provider, Some("veco") | None)
+        && let Some(ref v) = integrations.veco
+        && let Some(ref p) = v.ssh_key_file
+    {
+        let resolved = resolve_credential_path(p);
+        if resolved.exists() {
+            let user = v
+                .ssh_user
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "git".into());
+            return Some((resolved, user, v.ssh_port));
+        }
+    }
+    if let Some(ref g) = integrations.git
+        && let Some(ref p) = g.ssh_key_file
+    {
+        let resolved = resolve_credential_path(p);
+        if resolved.exists() {
+            let user = g
+                .ssh_user
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "git".into());
+            return Some((resolved, user, g.ssh_port));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub enum SshKeySource {
+    File(PathBuf),
+    InlinePem(String),
+}
+
+/// Resolved credential (HTTP token and/or SSH key) for authenticating against a Git remote.
 #[derive(Debug, Clone)]
 pub struct ResolvedGitAuth {
     pub provider: String,
+    pub auth_mode: String,
     pub username: String,
-    pub token: String,
+    pub token: Option<String>,
+    pub ssh_key: Option<SshKeySource>,
+    pub ssh_user: String,
+    pub ssh_port: Option<u16>,
 }
 
 impl ResolvedGitAuth {
     /// Formats the `Authorization` header suitable for Smart HTTP Git transport.
-    pub fn git_http_header(&self) -> String {
+    pub fn git_http_header(&self) -> Option<String> {
+        let tok = self
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
         if self.provider == "veco" {
-            format!("Authorization: Bearer {}", self.token)
+            Some(format!("Authorization: Bearer {tok}"))
         } else {
             let user = if self.username.trim().is_empty() {
                 "x-access-token"
             } else {
                 self.username.trim()
             };
-            let creds = BASE64.encode(format!("{user}:{}", self.token));
-            format!("Authorization: Basic {creds}")
+            let creds = BASE64.encode(format!("{user}:{tok}"));
+            Some(format!("Authorization: Basic {creds}"))
         }
+    }
+
+    pub fn prefers_ssh(&self) -> bool {
+        self.ssh_key.is_some()
+            && (self.auth_mode == "ssh" || self.auth_mode == "both" || self.token.is_none())
     }
 }
 
-/// Resolves the Git credential for a project: explicit `git_account_id`, provider account, or server `integrations.veco.token-file`.
+/// Converts an `http(s)://host/owner/repo.git` URL into `ssh://user@host[:port]/owner/repo.git`.
+pub fn https_url_to_ssh(remote_url: &str, ssh_user: &str, ssh_port: Option<u16>) -> Option<String> {
+    let parsed = Url::parse(remote_url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let path = parsed.path().trim_start_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    let user = if ssh_user.trim().is_empty() {
+        "git"
+    } else {
+        ssh_user.trim()
+    };
+    let port_part = match ssh_port {
+        Some(p) if p != 22 => format!(":{p}"),
+        _ => String::new(),
+    };
+    Some(format!("ssh://{user}@{host}{port_part}/{path}"))
+}
+
+fn known_hosts_path(local_storage_dir: &Path) -> PathBuf {
+    let base = local_storage_dir.parent().unwrap_or(local_storage_dir);
+    base.join("known_hosts")
+}
+
+fn build_ssh_command(key_path: &Path, known_hosts: &Path, ssh_port: Option<u16>) -> String {
+    let mut parts = vec![
+        "ssh".to_owned(),
+        "-i".to_owned(),
+        shell_quote(&key_path.display().to_string()),
+        "-o".to_owned(),
+        "IdentitiesOnly=yes".to_owned(),
+        "-o".to_owned(),
+        "BatchMode=yes".to_owned(),
+        "-o".to_owned(),
+        "ConnectTimeout=15".to_owned(),
+        "-o".to_owned(),
+        "StrictHostKeyChecking=accept-new".to_owned(),
+        "-o".to_owned(),
+        format!(
+            "UserKnownHostsFile={}",
+            shell_quote(&known_hosts.display().to_string())
+        ),
+    ];
+    if let Some(p) = ssh_port
+        && p != 22
+    {
+        parts.push("-p".to_owned());
+        parts.push(p.to_string());
+    }
+    parts.join(" ")
+}
+
+struct PreparedGitTransport {
+    remote_url: String,
+    http_header: Option<String>,
+    ssh_command: Option<String>,
+    _ephemeral_key: Option<NamedTempFile>,
+}
+
+fn is_scp_ssh_url(s: &str) -> bool {
+    !s.contains("://")
+        && s.split_once(':')
+            .is_some_and(|(lhs, rhs)| lhs.contains('@') && !rhs.is_empty())
+}
+
+fn prepare_git_transport(
+    local_storage_dir: &Path,
+    remote_url: &str,
+    auth: Option<&ResolvedGitAuth>,
+) -> Result<PreparedGitTransport> {
+    let is_http = remote_url.starts_with("http://") || remote_url.starts_with("https://");
+    let is_ssh = remote_url.starts_with("ssh://") || is_scp_ssh_url(remote_url);
+
+    let known_hosts = known_hosts_path(local_storage_dir);
+    if let Some(parent) = known_hosts.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    if let Some(a) = auth {
+        let use_ssh = (is_ssh && a.ssh_key.is_some()) || (is_http && a.prefers_ssh());
+        if use_ssh && let Some(ref src) = a.ssh_key {
+            let effective_url = if is_http {
+                https_url_to_ssh(remote_url, &a.ssh_user, a.ssh_port)
+                    .unwrap_or_else(|| remote_url.to_owned())
+            } else {
+                remote_url.to_owned()
+            };
+            let (key_path, ephemeral) = match src {
+                SshKeySource::File(p) => (p.clone(), None),
+                SshKeySource::InlinePem(pem) => {
+                    let f = write_ephemeral_ssh_key(pem)?;
+                    (f.path().to_path_buf(), Some(f))
+                }
+            };
+            let ssh_cmd = build_ssh_command(&key_path, &known_hosts, a.ssh_port);
+            return Ok(PreparedGitTransport {
+                remote_url: effective_url,
+                http_header: None,
+                ssh_command: Some(ssh_cmd),
+                _ephemeral_key: ephemeral,
+            });
+        }
+        if is_http && let Some(hdr) = a.git_http_header() {
+            return Ok(PreparedGitTransport {
+                remote_url: remote_url.to_owned(),
+                http_header: Some(hdr),
+                ssh_command: None,
+                _ephemeral_key: None,
+            });
+        }
+    }
+
+    Ok(PreparedGitTransport {
+        remote_url: remote_url.to_owned(),
+        http_header: None,
+        ssh_command: None,
+        _ephemeral_key: None,
+    })
+}
+
+/// Tests SSH authentication to a Git host using `ssh -T`.
+pub async fn test_ssh_connection(
+    local_storage_dir: &Path,
+    base_url: &str,
+    ssh_user: &str,
+    ssh_port: Option<u16>,
+    key: &SshKeySource,
+) -> Result<String> {
+    let parsed = Url::parse(base_url)
+        .with_context(|| format!("invalid base_url for SSH test: {base_url:?}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("base_url has no host"))?;
+    let user = if ssh_user.trim().is_empty() {
+        "git"
+    } else {
+        ssh_user.trim()
+    };
+    let known_hosts = known_hosts_path(local_storage_dir);
+    if let Some(parent) = known_hosts.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let (key_path, _ephemeral) = match key {
+        SshKeySource::File(p) => (p.clone(), None),
+        SshKeySource::InlinePem(pem) => {
+            let f = write_ephemeral_ssh_key(pem)?;
+            (f.path().to_path_buf(), Some(f))
+        }
+    };
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-T",
+        "-i",
+        &key_path.display().to_string(),
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        &format!("UserKnownHostsFile={}", known_hosts.display()),
+    ]);
+    if let Some(p) = ssh_port
+        && p != 22
+    {
+        cmd.args(["-p", &p.to_string()]);
+    }
+    cmd.arg(format!("{user}@{host}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let out = cmd.output().await.context("spawning ssh -T")?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+    .trim()
+    .to_owned();
+    let lower = combined.to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("connection refused")
+        || lower.contains("could not resolve hostname")
+        || lower.contains("timed out")
+        || lower.contains("host key verification failed")
+        || lower.contains("no route to host")
+    {
+        bail!("SSH test failed: {combined}");
+    }
+    if out.status.success()
+        || lower.contains("successfully authenticated")
+        || lower.contains("welcome")
+        || lower.contains("hi ")
+        || lower.contains("interactive shell")
+        || lower.contains("git-receive-pack")
+        || lower.contains("veco")
+    {
+        return Ok(if combined.is_empty() {
+            format!("SSH authenticated to {user}@{host}")
+        } else {
+            combined
+        });
+    }
+    bail!(
+        "SSH handshake exited {}: {}",
+        out.status.code().unwrap_or(-1),
+        combined
+    )
+}
+
+fn auth_from_account(acct: GitAccountRow) -> ResolvedGitAuth {
+    let token = (!acct.token.trim().is_empty()).then(|| acct.token.trim().to_owned());
+    let ssh_key = (!acct.ssh_private_key.trim().is_empty())
+        .then(|| SshKeySource::InlinePem(acct.ssh_private_key.clone()));
+    let ssh_user = if acct.username.trim().is_empty() {
+        "git".into()
+    } else {
+        acct.username.trim().to_owned()
+    };
+    let ssh_port = acct
+        .ssh_port
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0);
+    ResolvedGitAuth {
+        provider: acct.provider,
+        auth_mode: if acct.auth_mode.trim().is_empty() {
+            if ssh_key.is_some() && token.is_some() {
+                "both".into()
+            } else if ssh_key.is_some() {
+                "ssh".into()
+            } else {
+                "token".into()
+            }
+        } else {
+            acct.auth_mode
+        },
+        username: acct.username,
+        token,
+        ssh_key,
+        ssh_user,
+        ssh_port,
+    }
+}
+
+/// Resolves the Git credential (token and/or SSH key) for a project:
+/// explicit `git_account_id`, latest provider account, or server defaults (`ssh-key-file` / `token-file`).
 pub async fn resolve_project_git_auth(
     pool: &SqlitePool,
     integrations: &IntegrationsConfig,
@@ -860,38 +1311,53 @@ pub async fn resolve_project_git_auth(
                 .bind(acct_id)
                 .fetch_optional(pool)
                 .await
-        && !acct.token.trim().is_empty()
     {
-        return Some(ResolvedGitAuth {
-            provider: acct.provider,
-            username: acct.username,
-            token: acct.token.trim().to_owned(),
-        });
+        let resolved = auth_from_account(acct);
+        if resolved.token.is_some() || resolved.ssh_key.is_some() {
+            return Some(resolved);
+        }
     }
     if let Ok(Some(acct)) = sqlx::query_as::<_, GitAccountRow>(
-        "SELECT * FROM git_accounts WHERE provider = ? AND token != '' ORDER BY updated_at DESC LIMIT 1",
+        "SELECT * FROM git_accounts WHERE provider = ? AND (token != '' OR ssh_private_key != '') ORDER BY updated_at DESC LIMIT 1",
     )
     .bind(&project.git_provider)
     .fetch_optional(pool)
     .await
     {
-        return Some(ResolvedGitAuth {
-            provider: acct.provider,
-            username: acct.username,
-            token: acct.token.trim().to_owned(),
-        });
+        return Some(auth_from_account(acct));
     }
-    if project.git_provider == "veco"
-        && let Some(tok) = integrations
+
+    let server_ssh = resolve_server_ssh_key(integrations, Some(&project.git_provider));
+    let server_token = if project.git_provider == "veco" {
+        integrations
             .veco
             .as_ref()
             .and_then(|v| v.load_token("veco").ok().flatten())
-        && !tok.trim().is_empty()
-    {
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+    } else {
+        None
+    };
+
+    if server_ssh.is_some() || server_token.is_some() {
+        let (ssh_key, ssh_user, ssh_port) = match server_ssh {
+            Some((path, user, port)) => (Some(SshKeySource::File(path)), user, port),
+            None => (None, "git".into(), None),
+        };
+        let auth_mode = match (&ssh_key, &server_token) {
+            (Some(_), Some(_)) => "both",
+            (Some(_), None) => "ssh",
+            _ => "token",
+        }
+        .to_owned();
         return Some(ResolvedGitAuth {
-            provider: "veco".into(),
+            provider: project.git_provider.clone(),
+            auth_mode,
             username: String::new(),
-            token: tok.trim().to_owned(),
+            token: server_token,
+            ssh_key,
+            ssh_user,
+            ssh_port,
         });
     }
     None
@@ -922,16 +1388,14 @@ pub async fn commit_and_push_project_snapshot(
     };
     let git_dir = project_bare_repo_dir(local_storage_dir, &project.id);
     let auth = resolve_project_git_auth(pool, integrations, project).await;
-    let auth_header = auth
-        .as_ref()
-        .filter(|_| remote_url.starts_with("http://") || remote_url.starts_with("https://"))
-        .map(ResolvedGitAuth::git_http_header);
+    let transport = prepare_git_transport(local_storage_dir, remote_url, auth.as_ref())?;
     let push_spec = format!("{git_ref}:{git_ref}");
-    let (pushed, push_note) = match run_git(
+    let (pushed, push_note) = match run_git_with_transport(
         &git_dir,
-        &["push", remote_url, &push_spec],
+        &["push", &transport.remote_url, &push_spec],
         None,
-        auth_header.as_deref(),
+        transport.http_header.as_deref(),
+        transport.ssh_command.as_deref(),
     )
     .await
     {
@@ -971,21 +1435,19 @@ pub async fn sync_project_git_ref(
     let git_dir = project_bare_repo_dir(local_storage_dir, &project.id);
     ensure_bare_repo(&git_dir).await?;
 
-    let auth_header = auth
-        .filter(|a| !a.token.trim().is_empty())
-        .filter(|_| remote_url.starts_with("http://") || remote_url.starts_with("https://"))
-        .map(ResolvedGitAuth::git_http_header);
+    let transport = prepare_git_transport(local_storage_dir, remote_url, auth)?;
 
     let remote_tracking_ref = "refs/desk/remote-head";
     let fetch_spec = format!("+{git_ref}:{remote_tracking_ref}");
     let mut imported_tickets = 0usize;
     let mut fetched_sha = None;
 
-    if run_git(
+    if run_git_with_transport(
         &git_dir,
-        &["fetch", "--no-tags", remote_url, &fetch_spec],
+        &["fetch", "--no-tags", &transport.remote_url, &fetch_spec],
         None,
-        auth_header.as_deref(),
+        transport.http_header.as_deref(),
+        transport.ssh_command.as_deref(),
     )
     .await
     .is_ok()
@@ -1010,11 +1472,12 @@ pub async fn sync_project_git_ref(
     .await?;
 
     let push_spec = format!("{git_ref}:{git_ref}");
-    let (pushed, push_note) = match run_git(
+    let (pushed, push_note) = match run_git_with_transport(
         &git_dir,
-        &["push", remote_url, &push_spec],
+        &["push", &transport.remote_url, &push_spec],
         None,
-        auth_header.as_deref(),
+        transport.http_header.as_deref(),
+        transport.ssh_command.as_deref(),
     )
     .await
     {
@@ -1171,5 +1634,19 @@ mod tests {
         assert!(normalize_git_repo(None, None, None, None).is_err());
         assert!(validate_git_ref("refs/heads/main").is_err());
         assert!(validate_git_ref("refs/desk/state").is_ok());
+        assert_eq!(
+            https_url_to_ssh("https://veco.bresilla.com/servworks/desk.git", "git", None)
+                .as_deref(),
+            Some("ssh://git@veco.bresilla.com/servworks/desk.git")
+        );
+        assert_eq!(
+            https_url_to_ssh(
+                "https://veco.bresilla.com/servworks/desk.git",
+                "git",
+                Some(2222)
+            )
+            .as_deref(),
+            Some("ssh://git@veco.bresilla.com:2222/servworks/desk.git")
+        );
     }
 }

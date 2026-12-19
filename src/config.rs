@@ -141,11 +141,24 @@ impl WebhooksConfig {
 #[serde(rename_all = "kebab-case")]
 pub struct IntegrationsConfig {
     #[serde(default)]
+    pub git: Option<GitIntegrationConfig>,
+    #[serde(default)]
     pub veco: Option<SiblingServiceConfig>,
     #[serde(default)]
     pub cast: Option<SiblingServiceConfig>,
     #[serde(default)]
     pub bank: Option<SiblingServiceConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct GitIntegrationConfig {
+    #[serde(default, alias = "ssh_key_file")]
+    pub ssh_key_file: Option<PathBuf>,
+    #[serde(default, alias = "ssh_user")]
+    pub ssh_user: Option<String>,
+    #[serde(default, alias = "ssh_port")]
+    pub ssh_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,6 +167,12 @@ pub struct SiblingServiceConfig {
     pub url: String,
     #[serde(default, alias = "token_file")]
     pub token_file: Option<PathBuf>,
+    #[serde(default, alias = "ssh_key_file")]
+    pub ssh_key_file: Option<PathBuf>,
+    #[serde(default, alias = "ssh_user")]
+    pub ssh_user: Option<String>,
+    #[serde(default, alias = "ssh_port")]
+    pub ssh_port: Option<u16>,
 }
 
 impl SiblingServiceConfig {

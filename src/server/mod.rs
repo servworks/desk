@@ -317,6 +317,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/integrations/git/repos", get(integrations::list_git_repos))
         .route(
+            "/integrations/git/ssh-key",
+            get(integrations::get_server_ssh_key),
+        )
+        .route(
             "/integrations/git/accounts",
             get(integrations::list_git_accounts).post(integrations::create_git_account),
         )

@@ -17,8 +17,9 @@ use crate::{
     domain::{
         automation::{AutomationContext, evaluate_rules},
         git_store::{
-            normalize_veco_repo_list, resolve_project_git_auth, sync_project_git_ref,
-            validate_git_provider,
+            SshKeySource, derive_ssh_public_key, generate_ed25519_keypair, inspect_ssh_key_file,
+            normalize_veco_repo_list, resolve_project_git_auth, resolve_server_ssh_key,
+            sync_project_git_ref, test_ssh_connection, validate_auth_mode, validate_git_provider,
         },
         lexorank::rank_between,
         transitions::record_state_transition,
@@ -842,21 +843,25 @@ pub async fn list_git_repos(
         .await?
     };
 
+    let server_has_ssh =
+        resolve_server_ssh_key(&state.config.integrations, Some(&provider)).is_some();
+
     let (base, token_owned, auth_configured): (String, Option<String>, bool) =
         if let Some(acct) = account {
             provider = acct.provider.clone();
             let has_tok = !acct.token.trim().is_empty();
+            let has_ssh = !acct.ssh_private_key.trim().is_empty();
             (
                 acct.base_url,
                 if has_tok { Some(acct.token) } else { None },
-                has_tok,
+                has_tok || has_ssh || server_has_ssh,
             )
         } else if provider == "veco" {
             let Some(veco_cfg) = state.config.integrations.veco.as_ref() else {
                 return Ok(Json(json!({
                     "provider": "veco",
                     "configured": false,
-                    "auth_configured": false,
+                    "auth_configured": server_has_ssh,
                     "repos": [],
                 })));
             };
@@ -867,12 +872,12 @@ pub async fn list_git_repos(
                 .map(|z| z.as_str().trim().to_owned())
                 .filter(|s| !s.is_empty());
             let has_tok = tok.is_some();
-            (veco_cfg.url.clone(), tok, has_tok)
+            (veco_cfg.url.clone(), tok, has_tok || server_has_ssh)
         } else {
             return Ok(Json(json!({
                 "provider": provider,
                 "configured": false,
-                "auth_configured": false,
+                "auth_configured": server_has_ssh,
                 "repos": [],
             })));
         };
@@ -903,7 +908,35 @@ pub async fn list_git_repos(
     })))
 }
 
-// --- Git Accounts (forge credentials stored in SQLite) ---
+// --- Server SSH Deploy Key & Git Accounts (token and/or SSH credentials) ---
+
+pub async fn get_server_ssh_key(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let _principal = state.authenticate(&headers, Some(peer)).await?;
+    let Some((path, ssh_user, ssh_port)) = resolve_server_ssh_key(&state.config.integrations, None)
+    else {
+        return Ok(Json(json!({
+            "configured": false,
+            "public_key": "",
+            "fingerprint": "",
+            "ssh_user": "git",
+            "ssh_port": Value::Null,
+        })));
+    };
+    let (public_key, fingerprint) = inspect_ssh_key_file(&path)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(json!({
+        "configured": true,
+        "public_key": public_key,
+        "fingerprint": fingerprint,
+        "ssh_user": ssh_user,
+        "ssh_port": ssh_port,
+    })))
+}
 
 pub async fn list_git_accounts(
     State(state): State<AppState>,
@@ -928,7 +961,15 @@ pub struct CreateGitAccountBody {
     #[serde(default)]
     pub username: String,
     #[serde(default)]
+    pub auth_mode: String,
+    #[serde(default)]
     pub token: String,
+    #[serde(default)]
+    pub ssh_private_key: String,
+    #[serde(default)]
+    pub generate_ssh_key: bool,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
 }
 
 pub async fn create_git_account(
@@ -945,6 +986,21 @@ pub async fn create_git_account(
     }
     let provider =
         validate_git_provider(&body.provider).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let auth_mode = validate_auth_mode(if body.auth_mode.trim().is_empty() {
+        if body.generate_ssh_key || !body.ssh_private_key.trim().is_empty() {
+            if body.token.trim().is_empty() {
+                "ssh"
+            } else {
+                "both"
+            }
+        } else {
+            "token"
+        }
+    } else {
+        &body.auth_mode
+    })
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
     let default_base = match provider.as_str() {
         "veco" => state
             .config
@@ -974,6 +1030,30 @@ pub async fn create_git_account(
             "base_url must use http or https".into(),
         ));
     }
+
+    let (ssh_private_key, ssh_public_key) = if matches!(auth_mode.as_str(), "ssh" | "both") {
+        let raw_key = body.ssh_private_key.trim();
+        if raw_key.is_empty() || body.generate_ssh_key {
+            let comment = format!("desk:{name}");
+            generate_ed25519_keypair(&comment)
+                .await
+                .map_err(ApiError::Internal)?
+        } else {
+            let pub_k = derive_ssh_public_key(raw_key)
+                .await
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+            (raw_key.to_owned(), pub_k)
+        }
+    } else {
+        (String::new(), String::new())
+    };
+
+    let token = if matches!(auth_mode.as_str(), "token" | "both") {
+        body.token.trim().to_owned()
+    } else {
+        String::new()
+    };
+
     let now = now_iso();
     let row = GitAccountRow {
         id: Uuid::now_v7().to_string(),
@@ -981,14 +1061,19 @@ pub async fn create_git_account(
         provider,
         base_url: base_url.trim_end_matches('/').to_owned(),
         username: body.username.trim().to_owned(),
-        token: body.token.trim().to_owned(),
+        token,
+        auth_mode,
+        ssh_private_key,
+        ssh_public_key,
+        ssh_port: body.ssh_port.map(i64::from),
         created_by: principal.sub,
         created_at: now.clone(),
         updated_at: now,
     };
     sqlx::query(concat!(
-        "INSERT INTO git_accounts (id, name, provider, base_url, username, token, created_by, created_at, updated_at) ",
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO git_accounts ",
+        "(id, name, provider, base_url, username, token, auth_mode, ssh_private_key, ssh_public_key, ssh_port, created_by, created_at, updated_at) ",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ))
     .bind(&row.id)
     .bind(&row.name)
@@ -996,6 +1081,10 @@ pub async fn create_git_account(
     .bind(&row.base_url)
     .bind(&row.username)
     .bind(&row.token)
+    .bind(&row.auth_mode)
+    .bind(&row.ssh_private_key)
+    .bind(&row.ssh_public_key)
+    .bind(row.ssh_port)
     .bind(&row.created_by)
     .bind(&row.created_at)
     .bind(&row.updated_at)
@@ -1036,22 +1125,57 @@ pub async fn test_git_account(
         .fetch_optional(&state.pool)
         .await?
         .ok_or_else(|| ApiError::NotFound("git account not found".into()))?;
-    let repos = fetch_repos_for_provider(
-        &state.http,
-        &acct.provider,
-        &acct.base_url,
-        if acct.token.trim().is_empty() {
-            None
+
+    let mut repo_count: Option<usize> = None;
+    let mut ssh_ok: Option<bool> = None;
+    let mut ssh_message: Option<String> = None;
+
+    if !acct.token.trim().is_empty() || acct.auth_mode == "token" {
+        let repos = fetch_repos_for_provider(
+            &state.http,
+            &acct.provider,
+            &acct.base_url,
+            if acct.token.trim().is_empty() {
+                None
+            } else {
+                Some(acct.token.as_str())
+            },
+        )
+        .await?;
+        repo_count = Some(repos.len());
+    }
+
+    if !acct.ssh_private_key.trim().is_empty() {
+        let ssh_user = if acct.username.trim().is_empty() {
+            "git"
         } else {
-            Some(acct.token.as_str())
-        },
-    )
-    .await?;
+            acct.username.trim()
+        };
+        let ssh_port = acct
+            .ssh_port
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0);
+        let msg = test_ssh_connection(
+            &state.config.storage.local_dir,
+            &acct.base_url,
+            ssh_user,
+            ssh_port,
+            &SshKeySource::InlinePem(acct.ssh_private_key.clone()),
+        )
+        .await
+        .map_err(|e| ApiError::Unavailable(e.to_string()))?;
+        ssh_ok = Some(true);
+        ssh_message = Some(msg);
+    }
+
     Ok(Json(json!({
         "ok": true,
         "provider": acct.provider,
+        "auth_mode": acct.auth_mode,
         "base_url": acct.base_url,
-        "repo_count": repos.len(),
+        "repo_count": repo_count,
+        "ssh_ok": ssh_ok,
+        "ssh_message": ssh_message,
     })))
 }
 
