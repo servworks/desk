@@ -11,7 +11,10 @@ use crate::{
     auth::{DeskClaims, ProjectPerm},
     config::ServerConfig,
     db::{connect_sqlite, models::TokenRecord},
-    domain::workflow::{DEFAULT_WORKFLOW_STATES, normalize_project_key},
+    domain::{
+        git_store::{DEFAULT_GIT_REF, normalize_git_repo, validate_git_ref, validate_storage_mode},
+        workflow::{DEFAULT_WORKFLOW_STATES, normalize_project_key},
+    },
     server::state::{AppState, now_iso},
     storage::run_sqlite_backup,
 };
@@ -62,12 +65,22 @@ pub enum AdminTokenCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum AdminProjectCommand {
-    /// Create a project directly in SQLite
+    /// Create a Git-backed project directly in SQLite
     Create {
         key: String,
         name: String,
+        /// Required Git repository (`owner/repo` on Veco or full Git URL)
         #[arg(long)]
-        repo: Option<String>,
+        repo: String,
+        /// Git provider (`veco`, `github`, `gitlab`, `gitea`, `git`)
+        #[arg(long)]
+        provider: Option<String>,
+        /// Ticket storage mode (`local` or `git`)
+        #[arg(long, default_value = "local")]
+        storage: String,
+        /// Orphan Git ref when `--storage git` is enabled
+        #[arg(long, default_value = DEFAULT_GIT_REF)]
+        git_ref: String,
     },
     /// List projects
     List,
@@ -209,18 +222,41 @@ pub async fn run_admin(config_path: Option<PathBuf>, cmd: AdminCommand) -> Resul
             Ok(())
         }
         AdminCommand::Token(AdminTokenCommand::Keygen { .. }) => unreachable!(),
-        AdminCommand::Project(AdminProjectCommand::Create { key, name, repo }) => {
+        AdminCommand::Project(AdminProjectCommand::Create {
+            key,
+            name,
+            repo,
+            provider,
+            storage,
+            git_ref,
+        }) => {
             let norm = normalize_project_key(&key)?;
+            let veco_base = cfg.integrations.veco.as_ref().map(|v| v.url.as_str());
+            let (binding_opt, url_opt) = if repo.contains("://") || repo.starts_with("git@") {
+                (None, Some(repo.as_str()))
+            } else {
+                (Some(repo.as_str()), None)
+            };
+            let normalized =
+                normalize_git_repo(provider.as_deref(), binding_opt, url_opt, veco_base)?;
+            let storage_mode = validate_storage_mode(&storage)?;
+            let git_ref_norm = validate_git_ref(&git_ref)?;
             let id = Uuid::now_v7().to_string();
             let now = now_iso();
             let mut tx = pool.begin().await?;
-            sqlx::query(
-                "INSERT INTO projects (id, key, name, description, icon, color, visibility, next_issue_number, repo_binding, created_at, updated_at) VALUES (?, ?, ?, '', 'folder', '#6366f1', 'internal', 1, ?, ?, ?)",
-            )
+            sqlx::query(concat!(
+                "INSERT INTO projects (id, key, name, description, icon, color, visibility, next_issue_number, ",
+                "git_provider, repo_binding, repo_url, storage_mode, git_ref, created_at, updated_at) ",
+                "VALUES (?, ?, ?, '', 'folder', '#6366f1', 'internal', 1, ?, ?, ?, ?, ?, ?, ?)"
+            ))
             .bind(&id)
             .bind(&norm)
             .bind(name.trim())
-            .bind(&repo)
+            .bind(&normalized.git_provider)
+            .bind(&normalized.repo_binding)
+            .bind(&normalized.repo_url)
+            .bind(&storage_mode)
+            .bind(&git_ref_norm)
             .bind(&now)
             .bind(&now)
             .execute(&mut *tx)
@@ -243,7 +279,16 @@ pub async fn run_admin(config_path: Option<PathBuf>, cmd: AdminCommand) -> Resul
             tx.commit().await?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({ "id": id, "key": norm, "name": name }))?
+                serde_json::to_string_pretty(&json!({
+                    "id": id,
+                    "key": norm,
+                    "name": name,
+                    "git_provider": normalized.git_provider,
+                    "repo_binding": normalized.repo_binding,
+                    "repo_url": normalized.repo_url,
+                    "storage_mode": storage_mode,
+                    "git_ref": git_ref_norm,
+                }))?
             );
             Ok(())
         }

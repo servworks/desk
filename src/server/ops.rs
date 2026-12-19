@@ -20,7 +20,7 @@ use crate::{
     },
     error::{ApiError, ApiResult},
     server::{
-        projects::resolve_project,
+        projects::{require_bound_repo, resolve_project},
         state::{AppState, now_iso},
         tickets::hydrate_summaries,
     },
@@ -161,6 +161,7 @@ pub async fn import_project(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let project = resolve_project(&state, &key).await?;
     principal.require_project_write(&project.key)?;
+    require_bound_repo(&project)?;
 
     let specs = match body.format.to_ascii_lowercase().as_str() {
         "csv" => {
@@ -253,6 +254,14 @@ pub async fn import_project(
     }
 
     tx.commit().await?;
+    state.emit_and_dispatch(
+        "ticket.imported",
+        Some(project.id),
+        Some(project.key),
+        None,
+        &principal.sub,
+        json!({ "imported_count": created_keys.len() }),
+    );
     Ok((
         StatusCode::CREATED,
         Json(json!({ "imported_count": created_keys.len(), "keys": created_keys })),
@@ -733,6 +742,7 @@ pub async fn submit_intake_form(
         return Err(ApiError::BadRequest("title is required".into()));
     }
     let project = resolve_project(&state, &form.project_id).await?;
+    require_bound_repo(&project)?;
     let triage_ws: WorkflowState = sqlx::query_as(
         "SELECT * FROM workflow_states WHERE project_id = ? ORDER BY CASE category WHEN 'triage' THEN 0 ELSE 1 END, position ASC LIMIT 1",
     )
@@ -780,6 +790,14 @@ pub async fn submit_intake_form(
     tx.commit().await?;
 
     record_state_transition(&state.pool, &tid, &project.id, None, &triage_ws, &reporter).await;
+    state.emit_and_dispatch(
+        "ticket.created",
+        Some(project.id),
+        Some(project.key),
+        Some(key_text.clone()),
+        &reporter,
+        json!({ "ticket_key": key_text }),
+    );
     Ok((
         StatusCode::CREATED,
         Json(json!({ "ticket_key": key_text, "state": triage_ws.slug })),

@@ -35,7 +35,7 @@ use crate::{
     },
     error::{ApiError, ApiResult},
     server::{
-        projects::resolve_project,
+        projects::{require_bound_repo, resolve_project},
         state::{AppState, now_iso},
     },
 };
@@ -427,8 +427,7 @@ pub async fn create_ticket(
             project.key
         )));
     }
-
-    // Apply optional ticket template defaults.
+    require_bound_repo(&project)?;
     let tpl: Option<TicketTemplate> = if let Some(ref tid) = body.template_id {
         sqlx::query_as(
             "SELECT * FROM ticket_templates WHERE project_id = ? AND (id = ? OR lower(name) = ?)",
@@ -1171,6 +1170,7 @@ pub async fn update_ticket(
             project.key
         )));
     }
+    require_bound_repo(&project)?;
     if !principal.can_view_ticket(&state.pool, &ticket).await {
         return Err(ApiError::Forbidden("ticket is restricted".into()));
     }
@@ -1581,6 +1581,7 @@ pub async fn move_ticket(
             project.key
         )));
     }
+    require_bound_repo(&project)?;
     if !principal.can_view_ticket(&state.pool, &ticket).await {
         return Err(ApiError::Forbidden("ticket is restricted".into()));
     }
@@ -1771,6 +1772,8 @@ pub async fn bulk_update_tickets(
     for key in &body.tickets {
         let ticket = resolve_ticket(&state, key).await?;
         principal.require_project_write(&ticket.project_key)?;
+        let project = resolve_project(&state, &ticket.project_id).await?;
+        require_bound_repo(&project)?;
         if let Some(ref s) = body.state {
             let from_ws: WorkflowState =
                 sqlx::query_as("SELECT * FROM workflow_states WHERE id = ?")
@@ -1911,6 +1914,8 @@ pub async fn clone_ticket(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let orig = resolve_ticket(&state, &key).await?;
     principal.require_project_write(&orig.project_key)?;
+    let project = resolve_project(&state, &orig.project_id).await?;
+    require_bound_repo(&project)?;
     let ws = resolve_state_for_project(&state, &orig.project_id, None).await?;
     let now = now_iso();
 
@@ -2064,6 +2069,7 @@ pub async fn move_ticket_project(
     principal.require_project_write(&orig.project_key)?;
     let target = resolve_project(&state, &body.target_project).await?;
     principal.require_project_write(&target.key)?;
+    require_bound_repo(&target)?;
     if target.id == orig.project_id {
         return Err(ApiError::BadRequest(
             "ticket is already in target project".into(),
@@ -2225,6 +2231,8 @@ pub async fn create_comment(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let ticket = resolve_ticket(&state, &key).await?;
     principal.require_project_write(&ticket.project_key)?;
+    let project = resolve_project(&state, &ticket.project_id).await?;
+    require_bound_repo(&project)?;
     if body.body_md.trim().is_empty() {
         return Err(ApiError::BadRequest("comment body cannot be empty".into()));
     }
@@ -2334,6 +2342,8 @@ pub async fn update_comment(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let ticket = resolve_ticket(&state, &key).await?;
     principal.require_project_write(&ticket.project_key)?;
+    let project = resolve_project(&state, &ticket.project_id).await?;
+    require_bound_repo(&project)?;
     if body.body_md.trim().is_empty() {
         return Err(ApiError::BadRequest("comment body cannot be empty".into()));
     }
@@ -2473,6 +2483,8 @@ pub async fn create_checklist_item(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let ticket = resolve_ticket(&state, &key).await?;
     principal.require_project_write(&ticket.project_key)?;
+    let project = resolve_project(&state, &ticket.project_id).await?;
+    require_bound_repo(&project)?;
     let pos: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(position), -1) + 1 FROM ticket_checklists WHERE ticket_id = ?",
     )
@@ -2516,6 +2528,8 @@ pub async fn update_checklist_item(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let ticket = resolve_ticket(&state, &key).await?;
     principal.require_project_write(&ticket.project_key)?;
+    let project = resolve_project(&state, &ticket.project_id).await?;
+    require_bound_repo(&project)?;
     let mut item: ChecklistItem =
         sqlx::query_as("SELECT * FROM ticket_checklists WHERE id = ? AND ticket_id = ?")
             .bind(&item_id)
@@ -2808,6 +2822,8 @@ pub async fn upload_attachment(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let ticket = resolve_ticket(&state, &key).await?;
     principal.require_project_write(&ticket.project_key)?;
+    let project = resolve_project(&state, &ticket.project_id).await?;
+    require_bound_repo(&project)?;
 
     let max_bytes = state.config.storage.max_attachment_bytes;
     let mut file_name = "attachment.bin".to_owned();
@@ -2973,6 +2989,8 @@ pub async fn create_worklog(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let ticket = resolve_ticket(&state, &key).await?;
     principal.require_project_write(&ticket.project_key)?;
+    let project = resolve_project(&state, &ticket.project_id).await?;
+    require_bound_repo(&project)?;
     if body.minutes <= 0 {
         return Err(ApiError::BadRequest("minutes must be positive".into()));
     }
@@ -3026,6 +3044,8 @@ pub async fn update_worklog(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let ticket = resolve_ticket(&state, &key).await?;
     principal.require_project_write(&ticket.project_key)?;
+    let project = resolve_project(&state, &ticket.project_id).await?;
+    require_bound_repo(&project)?;
     let mut wl: Worklog = sqlx::query_as("SELECT * FROM worklogs WHERE id = ? AND ticket_id = ?")
         .bind(&wl_id)
         .bind(&ticket.id)

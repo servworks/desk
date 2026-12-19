@@ -1,0 +1,1030 @@
+//! Git repository binding validation and orphan-ref (`refs/desk/state`) bare Git storage engine.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use tokio::{io::AsyncWriteExt, process::Command};
+use url::Url;
+use uuid::Uuid;
+
+use crate::{
+    db::models::{CommentRow, Cycle, Label, Milestone, Project, TicketRow, WorkflowState},
+    domain::lexorank::rank_between,
+    server::state::now_iso,
+};
+
+pub const DEFAULT_GIT_REF: &str = "refs/desk/state";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedGitRepo {
+    pub git_provider: String,
+    pub repo_binding: String,
+    pub repo_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitSyncResult {
+    pub project_key: String,
+    pub storage_mode: String,
+    pub git_ref: String,
+    pub commit_sha: String,
+    pub exported_tickets: usize,
+    pub imported_tickets: usize,
+    pub pushed: bool,
+    pub push_note: Option<String>,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitStateSummary {
+    pub project_key: String,
+    pub git_provider: String,
+    pub repo_binding: Option<String>,
+    pub repo_url: Option<String>,
+    pub storage_mode: String,
+    pub git_ref: String,
+    pub commit_sha: Option<String>,
+    pub ticket_files: Vec<String>,
+    pub last_git_sync_at: Option<String>,
+    pub last_git_sync_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GitTicketDoc {
+    pub schema_version: u32,
+    pub id: String,
+    pub key_text: String,
+    pub number: i64,
+    pub kind: String,
+    pub title: String,
+    pub description_md: String,
+    pub state_slug: String,
+    pub priority: String,
+    pub assignee: Option<String>,
+    pub reporter: String,
+    pub resolution: Option<String>,
+    pub estimate_points: Option<f64>,
+    pub start_date: Option<String>,
+    pub due_at: Option<String>,
+    pub labels: Vec<String>,
+    pub comments: Vec<GitCommentDoc>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GitCommentDoc {
+    pub id: String,
+    pub author: String,
+    pub body_md: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub fn validate_git_provider(raw: &str) -> Result<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "veco" | "github" | "gitlab" | "gitea" | "git" => Ok(norm),
+        other => {
+            bail!("invalid git_provider {other:?} (expected veco, github, gitlab, gitea, or git)")
+        }
+    }
+}
+
+pub fn validate_storage_mode(raw: &str) -> Result<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "local" | "git" => Ok(norm),
+        other => bail!("invalid storage_mode {other:?} (expected local or git)"),
+    }
+}
+
+pub fn validate_git_ref(raw: &str) -> Result<String> {
+    let r = raw.trim();
+    ensure!(
+        r.starts_with("refs/desk/") && r.len() > "refs/desk/".len(),
+        "git_ref must live under refs/desk/* (e.g. refs/desk/state)"
+    );
+    ensure!(
+        !r.contains("..")
+            && !r.ends_with('/')
+            && !r.ends_with(".lock")
+            && r.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.')),
+        "invalid git_ref {r:?}"
+    );
+    Ok(r.to_owned())
+}
+
+fn validate_repo_slug(slug: &str) -> Result<String> {
+    let cleaned = slug
+        .trim()
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
+    ensure!(
+        cleaned.contains('/') && !cleaned.contains(".."),
+        "repo_binding must be in owner/repo format (got {slug:?})"
+    );
+    ensure!(
+        cleaned
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.')),
+        "repo_binding contains invalid characters: {slug:?}"
+    );
+    let parts: Vec<&str> = cleaned.split('/').collect();
+    ensure!(
+        parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()),
+        "repo_binding must have non-empty owner/name segments"
+    );
+    Ok(cleaned.to_owned())
+}
+
+fn infer_provider_from_host(host: &str) -> &'static str {
+    let h = host.to_ascii_lowercase();
+    if h == "github.com" || h.ends_with(".github.com") {
+        "github"
+    } else if h == "gitlab.com" || h.ends_with(".gitlab.com") {
+        "gitlab"
+    } else if h.contains("veco.") || h.contains("git.bresilla.") {
+        "veco"
+    } else {
+        "git"
+    }
+}
+
+/// Validates and normalizes a required Git repository binding from `(provider, repo_binding, repo_url)`.
+pub fn normalize_git_repo(
+    provider_opt: Option<&str>,
+    repo_binding_opt: Option<&str>,
+    repo_url_opt: Option<&str>,
+    default_veco_base: Option<&str>,
+) -> Result<NormalizedGitRepo> {
+    let raw_url = repo_url_opt.map(str::trim).filter(|s| !s.is_empty());
+    let raw_binding = repo_binding_opt.map(str::trim).filter(|s| !s.is_empty());
+
+    // Treat a URL pasted into repo_binding as repo_url.
+    let (raw_binding, raw_url) = match (raw_binding, raw_url) {
+        (Some(b), None)
+            if b.starts_with("https://")
+                || b.starts_with("http://")
+                || b.starts_with("ssh://")
+                || b.starts_with("git@")
+                || b.starts_with("file://") =>
+        {
+            (None, Some(b))
+        }
+        other => other,
+    };
+
+    if let Some(url_str) = raw_url {
+        let (inferred_provider, extracted_slug, canonical_url) =
+            if let Some(rest) = url_str.strip_prefix("git@") {
+                let (host, path) = rest
+                    .split_once(':')
+                    .ok_or_else(|| anyhow::anyhow!("invalid SSH git URL {url_str:?}"))?;
+                ensure!(
+                    !host.is_empty() && !host.contains(char::is_whitespace),
+                    "invalid SSH git host"
+                );
+                let slug = validate_repo_slug(path)?;
+                (
+                    infer_provider_from_host(host).to_owned(),
+                    slug,
+                    url_str.to_owned(),
+                )
+            } else {
+                let parsed = Url::parse(url_str)
+                    .with_context(|| format!("invalid git repo_url {url_str:?}"))?;
+                ensure!(
+                    matches!(parsed.scheme(), "https" | "http" | "ssh" | "file"),
+                    "repo_url must use https, http, ssh, or file scheme"
+                );
+                let host = parsed.host_str().unwrap_or("");
+                let slug = if parsed.scheme() == "file" {
+                    let tail = parsed
+                        .path()
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    validate_repo_slug(&tail)?
+                } else {
+                    validate_repo_slug(parsed.path())?
+                };
+                (
+                    infer_provider_from_host(host).to_owned(),
+                    slug,
+                    url_str.to_owned(),
+                )
+            };
+
+        let git_provider = match provider_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => validate_git_provider(p)?,
+            None => inferred_provider,
+        };
+        let repo_binding = match raw_binding {
+            Some(b) => validate_repo_slug(b)?,
+            None => extracted_slug,
+        };
+        return Ok(NormalizedGitRepo {
+            git_provider,
+            repo_binding,
+            repo_url: canonical_url,
+        });
+    }
+
+    let binding_raw = raw_binding.ok_or_else(|| {
+        anyhow::anyhow!("a Git repository (repo_binding or repo_url) is required for every project")
+    })?;
+    let repo_binding = validate_repo_slug(binding_raw)?;
+    let git_provider = match provider_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => validate_git_provider(p)?,
+        None => "veco".to_owned(),
+    };
+    let base = match git_provider.as_str() {
+        "github" => "https://github.com",
+        "gitlab" => "https://gitlab.com",
+        _ => default_veco_base
+            .map(|u| u.trim().trim_end_matches('/'))
+            .filter(|u| !u.is_empty())
+            .unwrap_or("https://veco.bresilla.com"),
+    };
+    let repo_url = format!("{base}/{repo_binding}.git");
+    Ok(NormalizedGitRepo {
+        git_provider,
+        repo_binding,
+        repo_url,
+    })
+}
+
+pub fn project_has_bound_repo(project: &Project) -> bool {
+    project
+        .repo_binding
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && project
+            .repo_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+pub fn project_bare_repo_dir(local_storage_dir: &Path, project_id: &str) -> PathBuf {
+    let base = local_storage_dir.parent().unwrap_or(local_storage_dir);
+    base.join("repos").join(format!("{project_id}.git"))
+}
+
+async fn run_git(
+    git_dir: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    extra_header: Option<&str>,
+) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir").arg(git_dir);
+    if let Some(hdr) = extra_header {
+        cmd.arg("-c").arg(format!("http.extraHeader={hdr}"));
+    }
+    cmd.args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning git {:?}", args))?;
+    if let Some(data) = stdin_bytes
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin.write_all(data).await?;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+async fn ensure_bare_repo(git_dir: &Path) -> Result<()> {
+    if git_dir.join("HEAD").exists() {
+        return Ok(());
+    }
+    if let Some(parent) = git_dir.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let out = Command::new("git")
+        .arg("init")
+        .arg("--bare")
+        .arg(git_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("spawning git init --bare")?;
+    ensure!(
+        out.status.success(),
+        "git init --bare failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+async fn git_hash_blob(git_dir: &Path, content: &[u8]) -> Result<String> {
+    run_git(
+        git_dir,
+        &["hash-object", "-w", "--stdin"],
+        Some(content),
+        None,
+    )
+    .await
+}
+
+async fn git_mktree(git_dir: &Path, entries: &[(String, String, String)]) -> Result<String> {
+    let mut lines = String::new();
+    for (mode, kind, spec) in entries {
+        lines.push_str(&format!("{mode} {kind} {spec}\n"));
+    }
+    run_git(git_dir, &["mktree"], Some(lines.as_bytes()), None).await
+}
+
+async fn git_rev_parse_opt(git_dir: &Path, rev: &str) -> Option<String> {
+    run_git(
+        git_dir,
+        &["rev-parse", "--verify", "--quiet", rev],
+        None,
+        None,
+    )
+    .await
+    .ok()
+    .filter(|s| !s.is_empty())
+}
+
+/// Writes the full project & ticket state to the project's orphan Git ref (`refs/desk/state`).
+pub async fn write_project_snapshot_to_git(
+    pool: &SqlitePool,
+    local_storage_dir: &Path,
+    project: &Project,
+    actor: &str,
+    message: &str,
+    extra_parent: Option<&str>,
+) -> Result<(String, usize)> {
+    let git_ref = validate_git_ref(&project.git_ref)?;
+    let git_dir = project_bare_repo_dir(local_storage_dir, &project.id);
+    ensure_bare_repo(&git_dir).await?;
+
+    let states: Vec<WorkflowState> =
+        sqlx::query_as("SELECT * FROM workflow_states WHERE project_id = ? ORDER BY position ASC")
+            .bind(&project.id)
+            .fetch_all(pool)
+            .await?;
+    let state_slug_by_id: BTreeMap<String, String> = states
+        .iter()
+        .map(|s| (s.id.clone(), s.slug.clone()))
+        .collect();
+    let labels: Vec<Label> =
+        sqlx::query_as("SELECT * FROM labels WHERE project_id = ? ORDER BY name ASC")
+            .bind(&project.id)
+            .fetch_all(pool)
+            .await?;
+    let cycles: Vec<Cycle> =
+        sqlx::query_as("SELECT * FROM cycles WHERE project_id = ? ORDER BY number ASC")
+            .bind(&project.id)
+            .fetch_all(pool)
+            .await?;
+    let milestones: Vec<Milestone> =
+        sqlx::query_as("SELECT * FROM milestones WHERE project_id = ? ORDER BY name ASC")
+            .bind(&project.id)
+            .fetch_all(pool)
+            .await?;
+    let tickets: Vec<TicketRow> = sqlx::query_as(
+        "SELECT * FROM tickets WHERE project_id = ? AND archived_at IS NULL ORDER BY number ASC",
+    )
+    .bind(&project.id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut ticket_entries: Vec<(String, String, String)> = Vec::with_capacity(tickets.len());
+    for t in &tickets {
+        let t_labels: Vec<(String,)> = sqlx::query_as(
+            "SELECT l.name FROM ticket_labels tl JOIN labels l ON l.id = tl.label_id WHERE tl.ticket_id = ? ORDER BY l.name ASC",
+        )
+        .bind(&t.id)
+        .fetch_all(pool)
+        .await?;
+        let comments: Vec<CommentRow> =
+            sqlx::query_as("SELECT * FROM comments WHERE ticket_id = ? ORDER BY created_at ASC")
+                .bind(&t.id)
+                .fetch_all(pool)
+                .await?;
+        let doc = GitTicketDoc {
+            schema_version: 1,
+            id: t.id.clone(),
+            key_text: t.key_text.clone(),
+            number: t.number,
+            kind: t.kind.clone(),
+            title: t.title.clone(),
+            description_md: t.description_md.clone(),
+            state_slug: state_slug_by_id
+                .get(&t.state_id)
+                .cloned()
+                .unwrap_or_else(|| "backlog".into()),
+            priority: t.priority.clone(),
+            assignee: t.assignee.clone(),
+            reporter: t.reporter.clone(),
+            resolution: t.resolution.clone(),
+            estimate_points: t.estimate_points,
+            start_date: t.start_date.clone(),
+            due_at: t.due_at.clone(),
+            labels: t_labels.into_iter().map(|(n,)| n).collect(),
+            comments: comments
+                .into_iter()
+                .map(|c| GitCommentDoc {
+                    id: c.id,
+                    author: c.author,
+                    body_md: c.body_md,
+                    created_at: c.created_at,
+                    updated_at: c.updated_at,
+                })
+                .collect(),
+            created_at: t.created_at.clone(),
+            updated_at: t.updated_at.clone(),
+            completed_at: t.completed_at.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&doc)?;
+        let blob = git_hash_blob(&git_dir, &bytes).await?;
+        ticket_entries.push((
+            "100644".into(),
+            "blob".into(),
+            format!("{blob}\t{}.json", t.key_text),
+        ));
+    }
+
+    let proj_json = serde_json::to_vec_pretty(&json!({
+        "schema_version": 1,
+        "key": project.key,
+        "name": project.name,
+        "description": project.description,
+        "git_provider": project.git_provider,
+        "repo_binding": project.repo_binding,
+        "repo_url": project.repo_url,
+        "storage_mode": project.storage_mode,
+        "git_ref": git_ref,
+    }))?;
+    let states_json = serde_json::to_vec_pretty(&states)?;
+    let labels_json = serde_json::to_vec_pretty(&labels)?;
+    let cycles_json = serde_json::to_vec_pretty(&cycles)?;
+    let milestones_json = serde_json::to_vec_pretty(&milestones)?;
+
+    let mut root_entries = vec![
+        (
+            "100644".into(),
+            "blob".into(),
+            format!(
+                "{}\tcycles.json",
+                git_hash_blob(&git_dir, &cycles_json).await?
+            ),
+        ),
+        (
+            "100644".into(),
+            "blob".into(),
+            format!(
+                "{}\tlabels.json",
+                git_hash_blob(&git_dir, &labels_json).await?
+            ),
+        ),
+        (
+            "100644".into(),
+            "blob".into(),
+            format!(
+                "{}\tmilestones.json",
+                git_hash_blob(&git_dir, &milestones_json).await?
+            ),
+        ),
+        (
+            "100644".into(),
+            "blob".into(),
+            format!(
+                "{}\tproject.json",
+                git_hash_blob(&git_dir, &proj_json).await?
+            ),
+        ),
+        (
+            "100644".into(),
+            "blob".into(),
+            format!(
+                "{}\tstates.json",
+                git_hash_blob(&git_dir, &states_json).await?
+            ),
+        ),
+    ];
+    if !ticket_entries.is_empty() {
+        let tickets_tree = git_mktree(&git_dir, &ticket_entries).await?;
+        root_entries.push((
+            "040000".into(),
+            "tree".into(),
+            format!("{tickets_tree}\ttickets"),
+        ));
+    }
+    let root_tree = git_mktree(&git_dir, &root_entries).await?;
+
+    let existing_tip = git_rev_parse_opt(&git_dir, &git_ref).await;
+    let mut parents: Vec<String> = Vec::new();
+    if let Some(tip) = existing_tip.clone() {
+        parents.push(tip);
+    }
+    if let Some(ep) = extra_parent
+        && !parents.iter().any(|p| p == ep)
+    {
+        parents.push(ep.to_owned());
+    }
+
+    // Skip creating a duplicate commit when tree hash is identical to current tip.
+    if let Some(ref tip) = existing_tip
+        && extra_parent.is_none()
+        && let Ok(existing_tree) = run_git(
+            &git_dir,
+            &["rev-parse", &format!("{tip}^{{tree}}")],
+            None,
+            None,
+        )
+        .await
+        && existing_tree == root_tree
+    {
+        return Ok((tip.clone(), tickets.len()));
+    }
+
+    let mut commit_cmd = Command::new("git");
+    commit_cmd
+        .arg("--git-dir")
+        .arg(&git_dir)
+        .arg("commit-tree")
+        .arg(&root_tree);
+    for p in &parents {
+        commit_cmd.arg("-p").arg(p);
+    }
+    commit_cmd
+        .arg("-m")
+        .arg(message)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", actor)
+        .env("GIT_AUTHOR_EMAIL", format!("{actor}@desk.local"))
+        .env("GIT_COMMITTER_NAME", "desk")
+        .env("GIT_COMMITTER_EMAIL", "desk@servworks.local")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = commit_cmd
+        .output()
+        .await
+        .context("spawning git commit-tree")?;
+    ensure!(
+        out.status.success(),
+        "git commit-tree failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let commit_sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    run_git(&git_dir, &["update-ref", &git_ref, &commit_sha], None, None).await?;
+
+    let now = now_iso();
+    let _ = sqlx::query(
+        "UPDATE projects SET last_git_sync_at = ?, last_git_sync_sha = ?, last_git_sync_error = NULL WHERE id = ?",
+    )
+    .bind(&now)
+    .bind(&commit_sha)
+    .bind(&project.id)
+    .execute(pool)
+    .await;
+
+    Ok((commit_sha, tickets.len()))
+}
+
+async fn import_tickets_from_git_ref(
+    pool: &SqlitePool,
+    git_dir: &Path,
+    project: &Project,
+    rev: &str,
+) -> Result<usize> {
+    let listing = match run_git(
+        git_dir,
+        &["ls-tree", "-r", "--name-only", rev, "tickets"],
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(_) => return Ok(0),
+    };
+    let states: Vec<WorkflowState> =
+        sqlx::query_as("SELECT * FROM workflow_states WHERE project_id = ? ORDER BY position ASC")
+            .bind(&project.id)
+            .fetch_all(pool)
+            .await?;
+    let default_state_id = states
+        .iter()
+        .find(|s| s.is_default != 0)
+        .or_else(|| states.first())
+        .map(|s| s.id.clone())
+        .ok_or_else(|| anyhow::anyhow!("project has no workflow states"))?;
+
+    let mut imported = 0usize;
+    let mut max_num = project.next_issue_number.saturating_sub(1);
+
+    for path in listing
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.ends_with(".json"))
+    {
+        let spec = format!("{rev}:{path}");
+        let raw = run_git(git_dir, &["cat-file", "-p", &spec], None, None).await?;
+        let Ok(doc) = serde_json::from_str::<GitTicketDoc>(&raw) else {
+            continue;
+        };
+        let state_id = states
+            .iter()
+            .find(|s| s.slug.eq_ignore_ascii_case(&doc.state_slug))
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| default_state_id.clone());
+
+        let existing: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, updated_at FROM tickets WHERE project_id = ? AND (id = ? OR upper(key_text) = upper(?))",
+        )
+        .bind(&project.id)
+        .bind(&doc.id)
+        .bind(&doc.key_text)
+        .fetch_optional(pool)
+        .await?;
+
+        if let Some((ex_id, ex_updated)) = existing {
+            if doc.updated_at > ex_updated {
+                sqlx::query(
+                    concat!(
+                        "UPDATE tickets SET title = ?, description_md = ?, state_id = ?, priority = ?, ",
+                        "assignee = ?, resolution = ?, estimate_points = ?, start_date = ?, due_at = ?, ",
+                        "updated_at = ?, completed_at = ? WHERE id = ?"
+                    ),
+                )
+                .bind(&doc.title)
+                .bind(&doc.description_md)
+                .bind(&state_id)
+                .bind(&doc.priority)
+                .bind(&doc.assignee)
+                .bind(&doc.resolution)
+                .bind(doc.estimate_points)
+                .bind(&doc.start_date)
+                .bind(&doc.due_at)
+                .bind(&doc.updated_at)
+                .bind(&doc.completed_at)
+                .bind(&ex_id)
+                .execute(pool)
+                .await?;
+                imported += 1;
+            }
+            for c in &doc.comments {
+                let _ = sqlx::query(
+                    "INSERT OR IGNORE INTO comments (id, ticket_id, author, body_md, edited, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)",
+                )
+                .bind(&c.id)
+                .bind(&ex_id)
+                .bind(&c.author)
+                .bind(&c.body_md)
+                .bind(&c.created_at)
+                .bind(&c.updated_at)
+                .execute(pool)
+                .await;
+            }
+        } else {
+            let num = if doc.number > 0 {
+                doc.number
+            } else {
+                max_num + 1
+            };
+            max_num = max_num.max(num);
+            let id_taken: bool = if doc.id.trim().is_empty() {
+                true
+            } else {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tickets WHERE id = ?")
+                    .bind(&doc.id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap_or(0)
+                    > 0
+            };
+            let tid = if id_taken {
+                Uuid::now_v7().to_string()
+            } else {
+                doc.id.clone()
+            };
+            let preferred_key = format!("{}-{num}", project.key);
+            let key_text = if doc.key_text.trim().is_empty()
+                || !doc
+                    .key_text
+                    .to_ascii_uppercase()
+                    .starts_with(&format!("{}-", project.key))
+            {
+                preferred_key
+            } else {
+                doc.key_text.clone()
+            };
+            let rank = rank_between(None, None);
+            sqlx::query(
+                concat!(
+                    "INSERT INTO tickets (id, project_id, project_key, number, key_text, kind, title, description_md, ",
+                    "state_id, priority, assignee, reporter, resolution, estimate_points, start_date, due_at, ",
+                    "board_rank, created_at, updated_at, completed_at) ",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+            )
+            .bind(&tid)
+            .bind(&project.id)
+            .bind(&project.key)
+            .bind(num)
+            .bind(&key_text)
+            .bind(&doc.kind)
+            .bind(&doc.title)
+            .bind(&doc.description_md)
+            .bind(&state_id)
+            .bind(&doc.priority)
+            .bind(&doc.assignee)
+            .bind(&doc.reporter)
+            .bind(&doc.resolution)
+            .bind(doc.estimate_points)
+            .bind(&doc.start_date)
+            .bind(&doc.due_at)
+            .bind(&rank)
+            .bind(&doc.created_at)
+            .bind(&doc.updated_at)
+            .bind(&doc.completed_at)
+            .execute(pool)
+            .await?;
+            for c in &doc.comments {
+                let cid = if id_taken {
+                    Uuid::now_v7().to_string()
+                } else {
+                    c.id.clone()
+                };
+                let _ = sqlx::query(
+                    "INSERT OR IGNORE INTO comments (id, ticket_id, author, body_md, edited, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)",
+                )
+                .bind(&cid)
+                .bind(&tid)
+                .bind(&c.author)
+                .bind(&c.body_md)
+                .bind(&c.created_at)
+                .bind(&c.updated_at)
+                .execute(pool)
+                .await;
+            }
+            imported += 1;
+        }
+    }
+
+    if max_num >= project.next_issue_number {
+        let _ = sqlx::query("UPDATE projects SET next_issue_number = ? WHERE id = ?")
+            .bind(max_num + 1)
+            .bind(&project.id)
+            .execute(pool)
+            .await;
+    }
+
+    Ok(imported)
+}
+
+/// Fetches remote `refs/desk/*`, merges into SQLite, commits updated snapshot, and pushes back.
+pub async fn sync_project_git_ref(
+    pool: &SqlitePool,
+    local_storage_dir: &Path,
+    project: &Project,
+    bearer_token: Option<&str>,
+    actor: &str,
+) -> Result<GitSyncResult> {
+    let git_ref = validate_git_ref(&project.git_ref)?;
+    let remote_url = project
+        .repo_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("project {} has no repo_url bound", project.key))?;
+    let git_dir = project_bare_repo_dir(local_storage_dir, &project.id);
+    ensure_bare_repo(&git_dir).await?;
+
+    let auth_header = bearer_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .filter(|_| remote_url.starts_with("http://") || remote_url.starts_with("https://"))
+        .map(|t| format!("Authorization: Bearer {t}"));
+
+    let remote_tracking_ref = "refs/desk/remote-head";
+    let fetch_spec = format!("+{git_ref}:{remote_tracking_ref}");
+    let mut imported_tickets = 0usize;
+    let mut fetched_sha = None;
+
+    if run_git(
+        &git_dir,
+        &["fetch", "--no-tags", remote_url, &fetch_spec],
+        None,
+        auth_header.as_deref(),
+    )
+    .await
+    .is_ok()
+        && let Some(rsha) = git_rev_parse_opt(&git_dir, remote_tracking_ref).await
+    {
+        imported_tickets = import_tickets_from_git_ref(pool, &git_dir, project, &rsha).await?;
+        fetched_sha = Some(rsha);
+    }
+
+    let (commit_sha, exported_tickets) = write_project_snapshot_to_git(
+        pool,
+        local_storage_dir,
+        project,
+        actor,
+        &format!(
+            "desk: sync {} ({exported_or_actor})",
+            project.key,
+            exported_or_actor = actor
+        ),
+        fetched_sha.as_deref(),
+    )
+    .await?;
+
+    let push_spec = format!("{git_ref}:{git_ref}");
+    let (pushed, push_note) = match run_git(
+        &git_dir,
+        &["push", remote_url, &push_spec],
+        None,
+        auth_header.as_deref(),
+    )
+    .await
+    {
+        Ok(_) => (true, None),
+        Err(err) => (false, Some(err.to_string())),
+    };
+
+    let synced_at = now_iso();
+    let _ = sqlx::query(
+        "UPDATE projects SET last_git_sync_at = ?, last_git_sync_sha = ?, last_git_sync_error = ? WHERE id = ?",
+    )
+    .bind(&synced_at)
+    .bind(&commit_sha)
+    .bind(&push_note)
+    .bind(&project.id)
+    .execute(pool)
+    .await;
+
+    Ok(GitSyncResult {
+        project_key: project.key.clone(),
+        storage_mode: project.storage_mode.clone(),
+        git_ref,
+        commit_sha,
+        exported_tickets,
+        imported_tickets,
+        pushed,
+        push_note,
+        synced_at,
+    })
+}
+
+pub async fn inspect_git_state(
+    local_storage_dir: &Path,
+    project: &Project,
+) -> Result<GitStateSummary> {
+    let git_dir = project_bare_repo_dir(local_storage_dir, &project.id);
+    let mut commit_sha = project.last_git_sync_sha.clone();
+    let mut ticket_files = Vec::new();
+    if git_dir.join("HEAD").exists()
+        && let Some(tip) = git_rev_parse_opt(&git_dir, &project.git_ref).await
+    {
+        commit_sha = Some(tip.clone());
+        if let Ok(list) = run_git(
+            &git_dir,
+            &["ls-tree", "-r", "--name-only", &tip, "tickets"],
+            None,
+            None,
+        )
+        .await
+        {
+            ticket_files = list
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+    }
+    Ok(GitStateSummary {
+        project_key: project.key.clone(),
+        git_provider: project.git_provider.clone(),
+        repo_binding: project.repo_binding.clone(),
+        repo_url: project.repo_url.clone(),
+        storage_mode: project.storage_mode.clone(),
+        git_ref: project.git_ref.clone(),
+        commit_sha,
+        ticket_files,
+        last_git_sync_at: project.last_git_sync_at.clone(),
+        last_git_sync_error: project.last_git_sync_error.clone(),
+    })
+}
+
+pub fn normalize_veco_repo_list(veco_base: &str, raw: Value) -> Vec<Value> {
+    let base = veco_base.trim().trim_end_matches('/');
+    let arr = raw
+        .as_array()
+        .cloned()
+        .or_else(|| raw.get("items").and_then(|v| v.as_array()).cloned())
+        .or_else(|| raw.get("repos").and_then(|v| v.as_array()).cloned())
+        .or_else(|| raw.get("data").and_then(|v| v.as_array()).cloned())
+        .unwrap_or_default();
+    arr.into_iter()
+        .filter_map(|item| {
+            let owner = item
+                .get("owner")
+                .and_then(|v| v.as_str().or_else(|| v.get("username").and_then(|u| u.as_str())))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let full_name = item
+                .get("full_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| match (owner, name) {
+                    (Some(o), Some(n)) => Some(format!("{o}/{n}")),
+                    _ => None,
+                })?;
+            let clone_url = item
+                .get("clone_url")
+                .or_else(|| item.get("http_url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{base}/{full_name}.git"));
+            Some(json!({
+                "provider": "veco",
+                "full_name": full_name,
+                "owner": owner.unwrap_or_else(|| full_name.split('/').next().unwrap_or("")),
+                "name": name.unwrap_or_else(|| full_name.rsplit('/').next().unwrap_or(&full_name)),
+                "clone_url": clone_url,
+                "default_branch": item.get("default_branch").and_then(|v| v.as_str()).unwrap_or("main"),
+                "description": item.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                "private": item.get("private").and_then(|v| v.as_bool()).unwrap_or(false),
+            }))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_veco_slug_and_external_urls() {
+        let v = normalize_git_repo(
+            None,
+            Some("servworks/desk"),
+            None,
+            Some("https://veco.bresilla.com"),
+        )
+        .unwrap();
+        assert_eq!(v.git_provider, "veco");
+        assert_eq!(v.repo_binding, "servworks/desk");
+        assert_eq!(v.repo_url, "https://veco.bresilla.com/servworks/desk.git");
+
+        let gh = normalize_git_repo(
+            None,
+            None,
+            Some("https://github.com/servworks/desk.git"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(gh.git_provider, "github");
+        assert_eq!(gh.repo_binding, "servworks/desk");
+        assert_eq!(gh.repo_url, "https://github.com/servworks/desk.git");
+
+        assert!(normalize_git_repo(None, None, None, None).is_err());
+        assert!(validate_git_ref("refs/heads/main").is_err());
+        assert!(validate_git_ref("refs/desk/state").is_ok());
+    }
+}

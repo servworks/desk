@@ -11,17 +11,36 @@ use crate::client::http::{ApiClient, print_json};
 pub enum ProjectCommand {
     /// List projects
     List,
-    /// Create a new project
+    /// Create a new Git-backed project
     Create {
         key: String,
         name: String,
         #[arg(long, default_value = "")]
         description: String,
+        /// Required Git repository (`owner/repo` on Veco or full Git URL)
         #[arg(long)]
-        repo: Option<String>,
+        repo: String,
+        /// Git provider (`veco`, `github`, `gitlab`, `gitea`, `git`)
+        #[arg(long)]
+        provider: Option<String>,
+        /// Ticket storage mode (`local` or `git`)
+        #[arg(long, default_value = "local")]
+        storage: String,
+        /// Orphan Git ref when `--storage git` is enabled
+        #[arg(long, default_value = "refs/desk/state")]
+        git_ref: String,
     },
     /// View project metadata and workflow states
     View { key: String },
+    /// List discoverable Git repositories from configured providers (default: Veco)
+    Repos {
+        #[arg(long, default_value = "veco")]
+        provider: String,
+        #[arg(short, long)]
+        query: Option<String>,
+    },
+    /// Sync a project's tickets with its orphan Git ref (`refs/desk/state`)
+    Sync { key: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -93,9 +112,10 @@ pub async fn run_project(api: &ApiClient, cmd: ProjectCommand, json_out: bool) -
             if let Some(arr) = val.as_array() {
                 for p in arr {
                     println!(
-                        "{:<10} {:<24} {}",
+                        "{:<10} {:<24} {:<8} {}",
                         p["key"].as_str().unwrap_or(""),
                         p["name"].as_str().unwrap_or(""),
+                        p["storage_mode"].as_str().unwrap_or("local"),
                         p["repo_binding"].as_str().unwrap_or("-")
                     );
                 }
@@ -107,7 +127,15 @@ pub async fn run_project(api: &ApiClient, cmd: ProjectCommand, json_out: bool) -
             name,
             description,
             repo,
+            provider,
+            storage,
+            git_ref,
         } => {
+            let (repo_binding, repo_url) = if repo.contains("://") || repo.starts_with("git@") {
+                (Value::Null, json!(repo))
+            } else {
+                (json!(repo), Value::Null)
+            };
             let val = api
                 .api_json(
                     Method::POST,
@@ -117,7 +145,11 @@ pub async fn run_project(api: &ApiClient, cmd: ProjectCommand, json_out: bool) -
                         "key": key,
                         "name": name,
                         "description": description,
-                        "repo_binding": repo,
+                        "git_provider": provider,
+                        "repo_binding": repo_binding,
+                        "repo_url": repo_url,
+                        "storage_mode": storage,
+                        "git_ref": git_ref,
                     })),
                 )
                 .await?;
@@ -126,6 +158,40 @@ pub async fn run_project(api: &ApiClient, cmd: ProjectCommand, json_out: bool) -
         ProjectCommand::View { key } => {
             let val = api
                 .api_json(Method::GET, &["projects", &key], &[], None)
+                .await?;
+            print_json(&val)
+        }
+        ProjectCommand::Repos { provider, query } => {
+            let mut params = vec![("provider", provider.as_str())];
+            if let Some(ref q) = query {
+                params.push(("q", q.as_str()));
+            }
+            let val = api
+                .api_json(
+                    Method::GET,
+                    &["integrations", "git", "repos"],
+                    &params,
+                    None,
+                )
+                .await?;
+            if json_out {
+                return print_json(&val);
+            }
+            if let Some(arr) = val["repos"].as_array() {
+                for r in arr {
+                    println!(
+                        "{:<32} {:<8} {}",
+                        r["full_name"].as_str().unwrap_or(""),
+                        r["provider"].as_str().unwrap_or("veco"),
+                        r["clone_url"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            Ok(())
+        }
+        ProjectCommand::Sync { key } => {
+            let val = api
+                .api_json(Method::POST, &["projects", &key, "git-sync"], &[], None)
                 .await?;
             print_json(&val)
         }

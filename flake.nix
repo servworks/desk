@@ -43,6 +43,7 @@
               clang
               mold
               sqlite
+              gitMinimal
               openssh
               jq
               curl

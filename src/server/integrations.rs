@@ -684,6 +684,85 @@ pub async fn bank_versions(
     Ok(Json(val))
 }
 
+#[derive(Deserialize)]
+pub struct GitReposQuery {
+    #[serde(default = "default_veco_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub q: String,
+}
+
+fn default_veco_provider() -> String {
+    "veco".into()
+}
+
+/// Lists available Git repositories from configured forges (starting with Veco) for project binding.
+pub async fn list_git_repos(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<GitReposQuery>,
+) -> ApiResult<Json<Value>> {
+    let _principal = state.authenticate(&headers, Some(peer)).await?;
+    let provider = q.provider.trim().to_ascii_lowercase();
+    if provider != "veco" {
+        return Ok(Json(json!({
+            "provider": provider,
+            "configured": false,
+            "repos": [],
+        })));
+    }
+    let Some(veco_cfg) = state.config.integrations.veco.as_ref() else {
+        return Ok(Json(json!({
+            "provider": "veco",
+            "configured": false,
+            "repos": [],
+        })));
+    };
+    let base = veco_cfg.url.trim().trim_end_matches('/');
+    let url = format!("{base}/api/v1/veco/repos");
+    let mut req = state.http.get(&url);
+    if let Ok(Some(tok)) = veco_cfg.load_token("veco") {
+        req = req.bearer_auth(tok.as_str());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| ApiError::Unavailable(format!("veco repo discovery failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(ApiError::Unavailable(format!(
+            "veco returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let raw: Value = resp
+        .json()
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
+    let needle = q.q.trim().to_ascii_lowercase();
+    let mut repos = crate::domain::git_store::normalize_veco_repo_list(base, raw);
+    if !needle.is_empty() {
+        repos.retain(|r| {
+            r["full_name"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains(&needle)
+                || r["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+        });
+    }
+    Ok(Json(json!({
+        "provider": "veco",
+        "configured": true,
+        "base_url": base,
+        "repos": repos,
+    })))
+}
+
 // --- Outbound webhooks management ---
 
 pub async fn list_outbound_webhooks(

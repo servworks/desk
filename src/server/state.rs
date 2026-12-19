@@ -272,10 +272,44 @@ impl AppState {
     ) {
         let ev = self
             .events
-            .publish(event, project_key, ticket_key, actor, data);
+            .publish(event, project_key, ticket_key.clone(), actor, data);
         let pool = self.pool.clone();
         let http = self.http.clone();
+        let storage_dir = self.config.storage.local_dir.clone();
+        let should_git_commit = event.starts_with("ticket.") || event.starts_with("comment.");
+        let ev_name = event.to_owned();
+        let actor_owned = actor.to_owned();
+        let tkey = ticket_key.unwrap_or_default();
         tokio::spawn(async move {
+            if should_git_commit
+                && let Some(ref pid) = project_id
+                && let Ok(Some(proj)) = sqlx::query_as::<_, crate::db::models::Project>(
+                    "SELECT * FROM projects WHERE id = ?",
+                )
+                .bind(pid)
+                .fetch_optional(&pool)
+                .await
+                && proj.storage_mode == "git"
+                && crate::domain::git_store::project_has_bound_repo(&proj)
+            {
+                let msg = if tkey.is_empty() {
+                    format!("desk: {ev_name} in {}", proj.key)
+                } else {
+                    format!("desk: {ev_name} {tkey}")
+                };
+                if let Err(err) = crate::domain::git_store::write_project_snapshot_to_git(
+                    &pool,
+                    &storage_dir,
+                    &proj,
+                    &actor_owned,
+                    &msg,
+                    None,
+                )
+                .await
+                {
+                    tracing::warn!(%err, project = %proj.key, "failed to commit refs/desk/state snapshot");
+                }
+            }
             dispatch_outbound_webhooks(pool, http, project_id, ev).await;
         });
     }

@@ -24,7 +24,8 @@ use desk::{
 type HmacSha256 = Hmac<Sha256>;
 
 struct TestHarness {
-    _tmp: TempDir,
+    tmp: TempDir,
+    pool: sqlx::SqlitePool,
     app: axum::Router,
     admin_token: String,
     git_secret: String,
@@ -92,7 +93,7 @@ impl TestHarness {
         };
 
         let pool = connect_sqlite(&cfg.database).await.unwrap();
-        let state = AppState::from_config(cfg, pool).await.unwrap();
+        let state = AppState::from_config(cfg, pool.clone()).await.unwrap();
         let mut projects = BTreeMap::new();
         projects.insert("*".into(), ProjectPerm::full());
         let (admin_token, _) = state
@@ -111,7 +112,8 @@ impl TestHarness {
             .unwrap();
         let app = build_router(state);
         Self {
-            _tmp: tmp,
+            tmp,
+            pool,
             app,
             admin_token,
             git_secret,
@@ -459,7 +461,9 @@ async fn jira_parity_workflows_automation_reports_rbac_sla_import_export() {
         .req(
             Method::POST,
             "/api/v1/projects",
-            Some(json!({ "key": "CORE", "name": "Core Platform" })),
+            Some(
+                json!({ "key": "CORE", "name": "Core Platform", "repo_binding": "servworks/core" }),
+            ),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -467,7 +471,7 @@ async fn jira_parity_workflows_automation_reports_rbac_sla_import_export() {
         .req(
             Method::POST,
             "/api/v1/projects",
-            Some(json!({ "key": "OPS", "name": "Operations" })),
+            Some(json!({ "key": "OPS", "name": "Operations", "repo_binding": "servworks/ops" })),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -1021,8 +1025,15 @@ async fn migration_0001_to_0002_preserves_existing_data() {
     .await
     .expect("0001 -> 0002 upgrade must succeed cleanly");
 
-    let (title, sec_level, enforce): (String, String, i64) = sqlx::query_as(
-        "SELECT t.title, t.security_level, p.enforce_transitions
+    let (title, sec_level, enforce, git_provider, storage_mode, git_ref): (
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+    ) = sqlx::query_as(
+        "SELECT t.title, t.security_level, p.enforce_transitions, p.git_provider, p.storage_mode, p.git_ref
          FROM tickets t JOIN projects p ON p.id = t.project_id
          WHERE t.key_text = 'LEG-1'",
     )
@@ -1032,6 +1043,9 @@ async fn migration_0001_to_0002_preserves_existing_data() {
     assert_eq!(title, "Keep me alive");
     assert_eq!(sec_level, "default");
     assert_eq!(enforce, 0);
+    assert_eq!(git_provider, "veco");
+    assert_eq!(storage_mode, "local");
+    assert_eq!(git_ref, "refs/desk/state");
 
     // Verify new tables exist and accept writes
     let tables_count: i64 = sqlx::query_scalar(
@@ -1045,4 +1059,195 @@ async fn migration_0001_to_0002_preserves_existing_data() {
     .await
     .unwrap();
     assert_eq!(tables_count, 14);
+}
+
+#[tokio::test]
+async fn git_backed_projects_strict_enforcement_and_orphan_ref_sync() {
+    let h = TestHarness::new().await;
+
+    // 1. Creating a project without a Git repo is rejected with 400.
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({ "key": "NOREPO", "name": "No Repo Allowed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Legacy unbound project blocks ticket creation/editing with 409 until bound.
+    let now = "2026-12-01T00:00:00Z";
+    sqlx::query(
+        "INSERT INTO projects (id, key, name, description, next_issue_number, repo_binding, repo_url, created_at, updated_at)
+         VALUES ('legacy-unbound', 'OLD', 'Legacy Unbound', '', 1, NULL, NULL, ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workflow_states (id, project_id, slug, name, category, position, color, is_default)
+         VALUES ('ws-old-todo', 'legacy-unbound', 'todo', 'Todo', 'unstarted', 1, '#999999', 1)",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets",
+            Some(json!({ "project": "OLD", "title": "Should be blocked" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Bind repo to legacy project -> ticket creation succeeds; unbinding is rejected.
+    let (st, bound) = h
+        .req(
+            Method::PATCH,
+            "/api/v1/projects/OLD",
+            Some(json!({ "repo_binding": "servworks/legacy" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bound["repo_binding"], "servworks/legacy");
+
+    let (st, _) = h
+        .req(
+            Method::PATCH,
+            "/api/v1/projects/OLD",
+            Some(json!({ "repo_binding": "", "repo_url": "" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets",
+            Some(json!({ "project": "OLD", "title": "Now allowed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["key_text"], "OLD-1");
+
+    // 3. In-.git storage mode (`refs/desk/state`) pushes to and pulls from a bare remote repo.
+    let remote_dir = h.tmp.path().join("remote-repo.git");
+    let init_out = std::process::Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote_dir)
+        .output()
+        .expect("git must be installed");
+    assert!(init_out.status.success());
+    let remote_url = format!("file://{}", remote_dir.display());
+
+    let (st, git_proj) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "key": "GITP",
+                "name": "Git Backed Project",
+                "git_provider": "git",
+                "repo_url": remote_url,
+                "storage_mode": "git"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(git_proj["storage_mode"], "git");
+    assert_eq!(git_proj["git_ref"], "refs/desk/state");
+
+    let (st, t1) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets",
+            Some(json!({
+                "project": "GITP",
+                "title": "Persist inside orphan ref",
+                "description_md": "Stored in refs/desk/state",
+                "labels": ["git-native"]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(t1["key_text"], "GITP-1");
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets/GITP-1/comments",
+            Some(json!({ "body_md": "Comment inside .git" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, sync_res) = h
+        .req(Method::POST, "/api/v1/projects/GITP/git-sync", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "git-sync failed: {sync_res}");
+    assert_eq!(sync_res["exported_tickets"], 1);
+    assert_eq!(sync_res["pushed"], true);
+
+    // Inspect remote bare repo directly: refs/desk/state exists with ticket JSON; main does not.
+    let ls_tree = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&remote_dir)
+        .args(["ls-tree", "-r", "--name-only", "refs/desk/state"])
+        .output()
+        .unwrap();
+    assert!(ls_tree.status.success());
+    let tree_files = String::from_utf8_lossy(&ls_tree.stdout);
+    assert!(tree_files.contains("project.json"), "tree: {tree_files}");
+    assert!(
+        tree_files.contains("tickets/GITP-1.json"),
+        "tree: {tree_files}"
+    );
+
+    let main_check = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&remote_dir)
+        .args(["rev-parse", "--verify", "--quiet", "refs/heads/main"])
+        .output()
+        .unwrap();
+    assert!(!main_check.status.success());
+
+    // Inspect git-state endpoint.
+    let (st, git_state) = h
+        .req(Method::GET, "/api/v1/projects/GITP/git-state", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(git_state["commit_sha"].is_string());
+
+    // Create a second project pointing to the same remote and pull tickets from refs/desk/state.
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "key": "MIRR",
+                "name": "Mirrored From Git",
+                "git_provider": "git",
+                "repo_url": remote_url,
+                "storage_mode": "git"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, pull_res) = h
+        .req(Method::POST, "/api/v1/projects/MIRR/git-sync", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "mirror git-sync failed: {pull_res}");
+    assert_eq!(pull_res["imported_tickets"], 1);
+
+    let (st, imported_list) = h
+        .req(Method::GET, "/api/v1/tickets?project=MIRR", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = imported_list.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["title"], "Persist inside orphan ref");
 }

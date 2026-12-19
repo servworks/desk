@@ -26,6 +26,8 @@ pub fn openapi_document() -> Value {
             "/api/v1/internal/revocations": { "post": { "summary": "HMAC-signed JTI revocation webhook" } },
             "/api/v1/projects": { "get": { "summary": "List projects" }, "post": { "summary": "Create project" } },
             "/api/v1/projects/{key}": { "get": { "summary": "Get project" }, "patch": { "summary": "Update project" }, "delete": { "summary": "Archive or delete project" } },
+            "/api/v1/projects/{key}/git-state": { "get": { "summary": "Inspect bound Git repository and refs/desk/state status" } },
+            "/api/v1/projects/{key}/git-sync": { "post": { "summary": "Fetch, merge, commit, and push refs/desk/state with remote Git repo" } },
             "/api/v1/projects/{key}/states": { "get": { "summary": "List workflow states" }, "post": { "summary": "Create workflow state" } },
             "/api/v1/projects/{key}/labels": { "get": { "summary": "List labels" }, "post": { "summary": "Create label" } },
             "/api/v1/projects/{key}/fields": { "get": { "summary": "List custom fields" }, "post": { "summary": "Create custom field" } },
@@ -74,6 +76,7 @@ pub fn openapi_document() -> Value {
             "/api/v1/webhooks/git": { "post": { "summary": "Inbound veco/GitHub/Gitea git webhook" } },
             "/api/v1/webhooks/cast": { "post": { "summary": "Inbound Cast CI webhook" } },
             "/api/v1/webhooks/outbound": { "get": { "summary": "List outbound webhooks" }, "post": { "summary": "Create outbound webhook" } },
+            "/api/v1/integrations/git/repos": { "get": { "summary": "Discover Git repositories from Veco or configured forges" } },
             "/api/v1/integrations/veco/import-issue": { "post": { "summary": "Import/link a veco Radicle issue onto a desk project" } },
             "/api/v1/integrations/bank/versions": { "get": { "summary": "Query Bank release versions for milestone linking" } }
         }

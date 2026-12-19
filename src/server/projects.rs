@@ -14,13 +14,30 @@ use crate::{
         AutomationRule, Component, CustomField, IntakeForm, Label, Project, ProjectMember,
         SavedView, SlaPolicy, TicketTemplate, WorkflowState, WorkflowTransition,
     },
-    domain::workflow::{
-        DEFAULT_WORKFLOW_STATES, normalize_project_key, slugify, validate_category,
-        validate_field_type, validate_kind, validate_priority,
+    domain::{
+        git_store::{
+            DEFAULT_GIT_REF, inspect_git_state, normalize_git_repo, project_has_bound_repo,
+            sync_project_git_ref, validate_git_ref, validate_storage_mode,
+            write_project_snapshot_to_git,
+        },
+        workflow::{
+            DEFAULT_WORKFLOW_STATES, normalize_project_key, slugify, validate_category,
+            validate_field_type, validate_kind, validate_priority,
+        },
     },
     error::{ApiError, ApiResult},
     server::state::{AppState, now_iso},
 };
+
+pub fn require_bound_repo(project: &Project) -> ApiResult<()> {
+    if !project_has_bound_repo(project) {
+        return Err(ApiError::Conflict(format!(
+            "project {} has no Git repository bound; bind a Git repository in project settings before creating or editing tickets",
+            project.key
+        )));
+    }
+    Ok(())
+}
 
 pub async fn resolve_project(state: &AppState, key_or_id: &str) -> ApiResult<Project> {
     let upper = key_or_id.trim().to_ascii_uppercase();
@@ -74,7 +91,15 @@ pub struct CreateProjectBody {
     #[serde(default)]
     pub visibility: Option<String>,
     #[serde(default)]
+    pub git_provider: Option<String>,
+    #[serde(default)]
     pub repo_binding: Option<String>,
+    #[serde(default)]
+    pub repo_url: Option<String>,
+    #[serde(default)]
+    pub storage_mode: Option<String>,
+    #[serde(default)]
+    pub git_ref: Option<String>,
 }
 
 pub async fn create_project(
@@ -92,6 +117,24 @@ pub async fn create_project(
     if name.is_empty() {
         return Err(ApiError::BadRequest("project name is required".into()));
     }
+    let veco_base = state
+        .config
+        .integrations
+        .veco
+        .as_ref()
+        .map(|v| v.url.as_str());
+    let repo = normalize_git_repo(
+        body.git_provider.as_deref(),
+        body.repo_binding.as_deref(),
+        body.repo_url.as_deref(),
+        veco_base,
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let storage_mode = validate_storage_mode(body.storage_mode.as_deref().unwrap_or("local"))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let git_ref = validate_git_ref(body.git_ref.as_deref().unwrap_or(DEFAULT_GIT_REF))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
     let now = now_iso();
     let project = Project {
         id: Uuid::now_v7().to_string(),
@@ -102,7 +145,14 @@ pub async fn create_project(
         color: body.color.unwrap_or_else(|| "#6366f1".into()),
         visibility: body.visibility.unwrap_or_else(|| "internal".into()),
         next_issue_number: 1,
-        repo_binding: body.repo_binding.filter(|s| !s.trim().is_empty()),
+        git_provider: repo.git_provider,
+        repo_binding: Some(repo.repo_binding),
+        repo_url: Some(repo.repo_url),
+        storage_mode,
+        git_ref,
+        last_git_sync_at: None,
+        last_git_sync_sha: None,
+        last_git_sync_error: None,
         enforce_transitions: 0,
         archived_at: None,
         created_at: now.clone(),
@@ -112,8 +162,9 @@ pub async fn create_project(
     let mut tx = state.pool.begin().await?;
     sqlx::query(
         concat!(
-            "INSERT INTO projects (id, key, name, description, icon, color, visibility, next_issue_number, repo_binding, created_at, updated_at) ",
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)"
+            "INSERT INTO projects (id, key, name, description, icon, color, visibility, next_issue_number, ",
+            "git_provider, repo_binding, repo_url, storage_mode, git_ref, created_at, updated_at) ",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)"
         ),
     )
     .bind(&project.id)
@@ -123,7 +174,11 @@ pub async fn create_project(
     .bind(&project.icon)
     .bind(&project.color)
     .bind(&project.visibility)
+    .bind(&project.git_provider)
     .bind(&project.repo_binding)
+    .bind(&project.repo_url)
+    .bind(&project.storage_mode)
+    .bind(&project.git_ref)
     .bind(&project.created_at)
     .bind(&project.updated_at)
     .execute(&mut *tx)
@@ -148,6 +203,18 @@ pub async fn create_project(
         .await?;
     }
     tx.commit().await?;
+
+    if project.storage_mode == "git" {
+        let _ = write_project_snapshot_to_git(
+            &state.pool,
+            &state.config.storage.local_dir,
+            &project,
+            &principal.sub,
+            &format!("desk: init project {}", project.key),
+            None,
+        )
+        .await;
+    }
 
     state
         .record_activity(
@@ -253,7 +320,11 @@ pub struct UpdateProjectBody {
     pub icon: Option<String>,
     pub color: Option<String>,
     pub visibility: Option<String>,
+    pub git_provider: Option<String>,
     pub repo_binding: Option<Option<String>>,
+    pub repo_url: Option<Option<String>>,
+    pub storage_mode: Option<String>,
+    pub git_ref: Option<String>,
     pub enforce_transitions: Option<bool>,
     pub archived: Option<bool>,
 }
@@ -288,8 +359,40 @@ pub async fn update_project(
     if let Some(v) = body.visibility {
         project.visibility = v;
     }
-    if let Some(rb) = body.repo_binding {
-        project.repo_binding = rb.filter(|s| !s.trim().is_empty());
+    if body.git_provider.is_some() || body.repo_binding.is_some() || body.repo_url.is_some() {
+        let next_binding = match body.repo_binding {
+            Some(opt) => opt,
+            None => project.repo_binding.clone(),
+        };
+        let next_url = match body.repo_url {
+            Some(opt) => opt,
+            None => project.repo_url.clone(),
+        };
+        let veco_base = state
+            .config
+            .integrations
+            .veco
+            .as_ref()
+            .map(|v| v.url.as_str());
+        let repo = normalize_git_repo(
+            body.git_provider
+                .as_deref()
+                .or(Some(project.git_provider.as_str())),
+            next_binding.as_deref(),
+            next_url.as_deref(),
+            veco_base,
+        )
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        project.git_provider = repo.git_provider;
+        project.repo_binding = Some(repo.repo_binding);
+        project.repo_url = Some(repo.repo_url);
+    }
+    if let Some(sm) = body.storage_mode {
+        project.storage_mode =
+            validate_storage_mode(&sm).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    }
+    if let Some(gr) = body.git_ref {
+        project.git_ref = validate_git_ref(&gr).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
     if let Some(et) = body.enforce_transitions {
         project.enforce_transitions = if et { 1 } else { 0 };
@@ -299,15 +402,21 @@ pub async fn update_project(
     }
     project.updated_at = now_iso();
 
-    sqlx::query(
-        "UPDATE projects SET name = ?, description = ?, icon = ?, color = ?, visibility = ?, repo_binding = ?, enforce_transitions = ?, archived_at = ?, updated_at = ? WHERE id = ?",
-    )
+    sqlx::query(concat!(
+        "UPDATE projects SET name = ?, description = ?, icon = ?, color = ?, visibility = ?, ",
+        "git_provider = ?, repo_binding = ?, repo_url = ?, storage_mode = ?, git_ref = ?, ",
+        "enforce_transitions = ?, archived_at = ?, updated_at = ? WHERE id = ?"
+    ))
     .bind(&project.name)
     .bind(&project.description)
     .bind(&project.icon)
     .bind(&project.color)
     .bind(&project.visibility)
+    .bind(&project.git_provider)
     .bind(&project.repo_binding)
+    .bind(&project.repo_url)
+    .bind(&project.storage_mode)
+    .bind(&project.git_ref)
     .bind(project.enforce_transitions)
     .bind(&project.archived_at)
     .bind(&project.updated_at)
@@ -315,7 +424,72 @@ pub async fn update_project(
     .execute(&state.pool)
     .await?;
 
+    if project.storage_mode == "git" && project_has_bound_repo(&project) {
+        let _ = write_project_snapshot_to_git(
+            &state.pool,
+            &state.config.storage.local_dir,
+            &project,
+            &principal.sub,
+            &format!("desk: update project {}", project.key),
+            None,
+        )
+        .await;
+    }
+
     Ok(Json(project))
+}
+
+pub async fn get_project_git_state(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_read(&project.key)?;
+    let summary = inspect_git_state(&state.config.storage.local_dir, &project)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(
+        serde_json::to_value(summary).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+pub async fn sync_project_git(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_write(&project.key)?;
+    require_bound_repo(&project)?;
+    if project.storage_mode != "git" {
+        return Err(ApiError::BadRequest(format!(
+            "project {} uses local storage_mode; switch storage_mode to 'git' in Settings to sync {}",
+            project.key, project.git_ref
+        )));
+    }
+    let token = state
+        .config
+        .integrations
+        .veco
+        .as_ref()
+        .and_then(|v| v.load_token("veco").ok().flatten());
+    let res = sync_project_git_ref(
+        &state.pool,
+        &state.config.storage.local_dir,
+        &project,
+        token.as_deref().map(|s| s.as_str()),
+        &principal.sub,
+    )
+    .await
+    .map_err(|e| ApiError::BadRequest(format!("git sync failed: {e}")))?;
+    Ok(Json(
+        serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 pub async fn delete_project(

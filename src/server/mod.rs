@@ -68,6 +68,11 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(projects::delete_project),
         )
         .route(
+            "/projects/{key}/git-state",
+            get(projects::get_project_git_state),
+        )
+        .route("/projects/{key}/git-sync", post(projects::sync_project_git))
+        .route(
             "/projects/{key}/states",
             get(projects::list_states).post(projects::create_state),
         )
@@ -310,6 +315,7 @@ pub fn build_router(state: AppState) -> Router {
             "/webhooks/outbound/{id}",
             delete(integrations::delete_outbound_webhook),
         )
+        .route("/integrations/git/repos", get(integrations::list_git_repos))
         .route(
             "/integrations/veco/import-issue",
             post(integrations::import_veco_issue),
