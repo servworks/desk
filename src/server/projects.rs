@@ -371,6 +371,12 @@ pub async fn update_project(
         project.visibility = v;
     }
     if body.git_provider.is_some() || body.repo_binding.is_some() || body.repo_url.is_some() {
+        let clearing_binding = matches!(body.repo_binding, Some(None))
+            || body
+                .repo_binding
+                .as_ref()
+                .and_then(|o| o.as_deref())
+                .is_some_and(|s| s.trim().is_empty());
         let has_new_binding = body
             .repo_binding
             .as_ref()
@@ -381,6 +387,11 @@ pub async fn update_project(
             .as_ref()
             .and_then(|o| o.as_deref())
             .is_some_and(|s| !s.trim().is_empty());
+        if clearing_binding && !has_new_url {
+            return Err(ApiError::BadRequest(
+                "cannot clear repo_binding without providing repo_url; every project requires a Git repository".into(),
+            ));
+        }
         let binding_is_url = body
             .repo_binding
             .as_ref()
@@ -394,19 +405,19 @@ pub async fn update_project(
                     || b.starts_with("file://")
             });
         let next_binding = match body.repo_binding {
-            Some(opt) => opt,
+            Some(opt) => opt.filter(|s| !s.trim().is_empty()),
             None if has_new_url => None,
             None => project.repo_binding.clone(),
         };
         let next_url = match body.repo_url {
-            Some(opt) => opt,
+            Some(opt) => opt.filter(|s| !s.trim().is_empty()),
             None if has_new_binding => None,
-            None if body.git_provider.is_some() && project.repo_binding.is_some() => None,
+            None if body.git_provider.is_some() && next_binding.is_some() => None,
             None => project.repo_url.clone(),
         };
         let provider_arg = match body.git_provider.as_deref() {
             Some(p) => Some(p),
-            None if (has_new_url && !has_new_binding) || binding_is_url => None,
+            None if has_new_url || binding_is_url => None,
             None => Some(project.git_provider.as_str()),
         };
         let veco_base = state

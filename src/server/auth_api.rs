@@ -25,7 +25,7 @@ use crate::{
     auth::{AuthPrincipal, SSH_NAMESPACE},
     db::models::{SshKeyRecord, TokenRecord},
     error::{ApiError, ApiResult},
-    server::state::{AppState, WebLoginScope, revoke_token_cascade},
+    server::state::{AppState, WebLoginScope, is_revoked_chain_conn, revoke_token_cascade},
     storage::run_sqlite_backup,
 };
 
@@ -38,6 +38,34 @@ fn intersect_project_perm(
         triage: a.triage && b.triage,
         write: a.write && b.write,
         admin: a.admin && b.admin,
+    }
+}
+
+fn parse_stored_claims(raw: &str, fail_closed: bool) -> ApiResult<ServworksClaims> {
+    match serde_json::from_str::<ServworksClaims>(raw) {
+        Ok(claims) => Ok(claims),
+        Err(_) if fail_closed => Err(ApiError::Forbidden(
+            "cannot verify stored token scopes".into(),
+        )),
+        Err(_) => Ok(ServworksClaims::default()),
+    }
+}
+
+fn parse_stored_audiences(
+    raw: Option<&str>,
+    default_aud: &str,
+    fail_closed: bool,
+) -> ApiResult<Vec<String>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(vec![default_aud.to_owned()]),
+        Some(s) => match serde_json::from_str::<Vec<String>>(s) {
+            Ok(v) if !v.is_empty() => Ok(v),
+            Ok(_) => Ok(vec![default_aud.to_owned()]),
+            Err(_) if fail_closed => Err(ApiError::Forbidden(
+                "cannot verify stored token audiences".into(),
+            )),
+            Err(_) => Ok(vec![default_aud.to_owned()]),
+        },
     }
 }
 
@@ -730,7 +758,7 @@ pub async fn rotate_token(
             "insufficient permissions to rotate token".into(),
         ));
     }
-    if existing.revoked_at.is_some() {
+    if existing.revoked_at.is_some() || state.is_revoked_chain(&jti).await? {
         return Err(ApiError::Conflict("cannot rotate a revoked token".into()));
     }
     let now = unix_now();
@@ -749,15 +777,15 @@ pub async fn rotate_token(
         ),
         None => existing.alg.parse::<TokenAlg>().ok(),
     };
-    let stored_claims: ServworksClaims =
-        serde_json::from_str(&existing.scopes_json).unwrap_or_default();
+    let stored_claims = parse_stored_claims(&existing.scopes_json, !principal.admin)?;
     let effective_claims = validate_subset_claims(&principal, stored_claims)?;
-    let stored_audiences: Option<Vec<String>> = existing
-        .audiences_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-        .filter(|v| !v.is_empty());
-    let effective_audiences = validate_subset_audiences(&principal, stored_audiences)?;
+    let default_aud = state.default_token_audience();
+    let stored_audiences = parse_stored_audiences(
+        existing.audiences_json.as_deref(),
+        &default_aud,
+        !principal.admin,
+    )?;
+    let effective_audiences = validate_subset_audiences(&principal, Some(stored_audiences))?;
     let effective_ttl = if !principal.admin {
         let existing_rem = (existing.expires_at as u64).saturating_sub(now);
         let cap = if let Some(p_exp) = principal.exp {
@@ -795,7 +823,10 @@ pub async fn rotate_token(
     let audiences_json = serde_json::to_string(&auds).unwrap_or_else(|_| "[\"desk\"]".into());
     let parent = existing.parent_jti.as_deref().filter(|s| !s.is_empty());
 
-    let mut tx = state.pool.begin().await?;
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if is_revoked_chain_conn(&mut tx, &jti).await? {
+        return Err(ApiError::Conflict("cannot rotate a revoked token".into()));
+    }
     let affected =
         sqlx::query("UPDATE tokens SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL")
             .bind(issued_at as i64)
@@ -808,6 +839,20 @@ pub async fn rotate_token(
             "token already rotated or revoked".into(),
         ));
     }
+    sqlx::query(concat!(
+        "WITH RECURSIVE tree(jti) AS (",
+        "  SELECT ? ",
+        "  UNION ",
+        "  SELECT t.jti FROM tokens t JOIN tree ON t.parent_jti = tree.jti",
+        ") ",
+        "UPDATE tokens ",
+        "SET revoked_at = ? ",
+        "WHERE revoked_at IS NULL AND jti IN (SELECT jti FROM tree)"
+    ))
+    .bind(&jti)
+    .bind(issued_at as i64)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO tokens (jti, subject, name, alg, scopes_json, parent_jti, audiences_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
@@ -850,7 +895,23 @@ pub async fn revoke_token(
     let is_self_jti = principal.jti.as_deref() == Some(jti.as_str());
     if !principal.admin {
         match existing {
-            Some(ref rec) if rec.subject == principal.sub => {}
+            Some(ref rec) if rec.subject == principal.sub => {
+                if !is_self_jti {
+                    let stored_claims = parse_stored_claims(&rec.scopes_json, true)?;
+                    validate_subset_claims(&principal, stored_claims)?;
+                    if let Some(raw_aud) = rec
+                        .audiences_json
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let default_aud = state.default_token_audience();
+                        let stored_audiences =
+                            parse_stored_audiences(Some(raw_aud), &default_aud, true)?;
+                        validate_subset_audiences(&principal, Some(stored_audiences))?;
+                    }
+                }
+            }
             Some(_) => {
                 return Err(ApiError::Forbidden(
                     "insufficient permissions to revoke token".into(),

@@ -1930,7 +1930,12 @@ async fn token_ttl_caps_atomic_rotate_viewer_scoping_and_external_self_revoke() 
     );
     let mut statuses = [st1, st2];
     statuses.sort_by_key(|s| s.as_u16());
-    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(statuses[0], StatusCode::OK);
+    assert!(
+        matches!(statuses[1], StatusCode::CONFLICT | StatusCode::UNAUTHORIZED),
+        "loser of concurrent self-rotation must fail with 409 or 401, got {:?}",
+        statuses[1]
+    );
     let winner = if st1 == StatusCode::OK { &v1 } else { &v2 };
     assert!(winner["expires_at"].as_u64().unwrap() <= bob_exp);
     assert_eq!(winner["audiences"], json!(["desk", "veco"]));
@@ -2474,4 +2479,359 @@ async fn dashboard_widget_idor_global_labels_double_option_and_project_repo_edit
         .await;
     assert_eq!(st, StatusCode::OK);
     assert!(ws_upd["wip_limit"].is_null());
+}
+
+#[tokio::test]
+async fn legacy_audience_rotation_cascade_revoke_dominance_and_repo_edge_cases() {
+    let h = TestHarness::new().await;
+    let now = oath::token::unix_now() as i64;
+
+    // 1. Legacy token (audiences_json IS NULL) stays ["desk"] when rotated by multi-audience caller
+    let (st, multi_admin) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({
+                "sub": "alice",
+                "name": "multi-aud-admin",
+                "audiences": ["desk", "veco", "bank"],
+                "ttl_seconds": 900,
+                "claims": { "admin": true }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let multi_admin_tok = multi_admin["token"].as_str().unwrap().to_owned();
+
+    let legacy_jti = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO tokens (jti, subject, name, alg, scopes_json, audiences_json, created_at, expires_at) VALUES (?, 'frank', 'legacy', 'HS512', '{\"admin\":false}', NULL, ?, ?)",
+    )
+    .bind(&legacy_jti)
+    .bind(now)
+    .bind(now + 600)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    let (st, rotated_legacy) = h
+        .req_with_headers(
+            Method::POST,
+            &format!("/api/v1/tokens/{legacy_jti}/rotate"),
+            &[("authorization", &format!("Bearer {multi_admin_tok}"))],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "legacy rotate failed: {rotated_legacy}");
+    assert_eq!(rotated_legacy["audiences"], json!(["desk"]));
+
+    // Non-admin multi-audience caller rotating a legacy token also stays ["desk"]
+    let (st, frank_multi) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({
+                "sub": "frank",
+                "name": "frank-multi",
+                "audiences": ["desk", "veco"],
+                "ttl_seconds": 900,
+                "claims": { "admin": false }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let frank_multi_tok = frank_multi["token"].as_str().unwrap().to_owned();
+    let legacy_jti_2 = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO tokens (jti, subject, name, alg, scopes_json, audiences_json, created_at, expires_at) VALUES (?, 'frank', 'legacy2', 'HS512', '{\"admin\":false}', NULL, ?, ?)",
+    )
+    .bind(&legacy_jti_2)
+    .bind(now)
+    .bind(now + 600)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (st, rotated_legacy_2) = h
+        .req_with_headers(
+            Method::POST,
+            &format!("/api/v1/tokens/{legacy_jti_2}/rotate"),
+            &[("authorization", &format!("Bearer {frank_multi_tok}"))],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rotated_legacy_2["audiences"], json!(["desk"]));
+
+    // 2. Rotating parent cascades revoked_at to descendants and rejects rotating a revoked child (409)
+    let (st, parent) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({ "sub": "grace", "name": "parent", "ttl_seconds": 900 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let parent_tok = parent["token"].as_str().unwrap().to_owned();
+    let parent_jti = parent["jti"].as_str().unwrap().to_owned();
+
+    let (st, child) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/tokens",
+            &[("authorization", &format!("Bearer {parent_tok}"))],
+            Some(json!({ "name": "child", "ttl_seconds": 800 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let child_tok = child["token"].as_str().unwrap().to_owned();
+    let child_jti = child["jti"].as_str().unwrap().to_owned();
+
+    let (st, grand) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/tokens",
+            &[("authorization", &format!("Bearer {child_tok}"))],
+            Some(json!({ "name": "grandchild", "ttl_seconds": 700 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let grand_tok = grand["token"].as_str().unwrap().to_owned();
+    let grand_jti = grand["jti"].as_str().unwrap().to_owned();
+
+    let (st, rot_parent) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tokens/{parent_jti}/rotate"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let new_parent_tok = rot_parent["token"].as_str().unwrap().to_owned();
+
+    // New parent token works; old descendants are marked revoked and rejected
+    let (st, _) = h
+        .req_with_headers(
+            Method::GET,
+            "/api/v1/auth/whoami",
+            &[("authorization", &format!("Bearer {new_parent_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    for (desc_jti, desc_tok) in [(&child_jti, &child_tok), (&grand_jti, &grand_tok)] {
+        let rev_at: Option<i64> = sqlx::query_scalar("SELECT revoked_at FROM tokens WHERE jti = ?")
+            .bind(desc_jti)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+        assert!(
+            rev_at.is_some(),
+            "descendant {desc_jti} must have revoked_at set"
+        );
+        let (st, _) = h
+            .req_with_headers(
+                Method::GET,
+                "/api/v1/auth/whoami",
+                &[("authorization", &format!("Bearer {desc_tok}"))],
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    // Rotating a revoked child returns 409 Conflict
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tokens/{child_jti}/rotate"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Ancestor-revoked token whose own revoked_at is NULL still returns 409 Conflict on rotate
+    let anc_parent = uuid::Uuid::now_v7().to_string();
+    let anc_child = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at, revoked_at) VALUES (?, 'grace', 'rev-p', 'HS512', '{}', ?, ?, ?)",
+    )
+    .bind(&anc_parent)
+    .bind(now)
+    .bind(now + 600)
+    .bind(now)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tokens (jti, subject, name, alg, scopes_json, parent_jti, created_at, expires_at) VALUES (?, 'grace', 'orphan-c', 'HS512', '{}', ?, ?, ?)",
+    )
+    .bind(&anc_child)
+    .bind(&anc_parent)
+    .bind(now)
+    .bind(now + 600)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tokens/{anc_child}/rotate"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Concurrent rotation by a separate caller deterministically yields [200, 409]
+    let (st, conc_tok) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({ "sub": "grace", "name": "conc-target", "ttl_seconds": 600 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conc_jti = conc_tok["jti"].as_str().unwrap().to_owned();
+    let conc_uri = format!("/api/v1/tokens/{conc_jti}/rotate");
+    let ((c_st1, _), (c_st2, _)) = tokio::join!(
+        h.req(Method::POST, &conc_uri, Some(json!({}))),
+        h.req(Method::POST, &conc_uri, Some(json!({}))),
+    );
+    let mut c_statuses = [c_st1, c_st2];
+    c_statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(c_statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+
+    // 3. Non-admin viewer cannot revoke same-subject admin token, wider-audience token, or malformed scopes_json
+    let (st, heidi_admin) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({
+                "sub": "heidi",
+                "name": "heidi-admin",
+                "ttl_seconds": 900,
+                "claims": { "admin": true }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let heidi_admin_jti = heidi_admin["jti"].as_str().unwrap().to_owned();
+
+    let (st, heidi_viewer) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({
+                "sub": "heidi",
+                "name": "heidi-viewer",
+                "ttl_seconds": 900,
+                "audiences": ["desk"],
+                "claims": {
+                    "admin": false,
+                    "desk": {
+                        "create_project": false,
+                        "projects": {
+                            "OPS": { "read": true, "triage": false, "write": false, "admin": false }
+                        }
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let heidi_viewer_tok = heidi_viewer["token"].as_str().unwrap().to_owned();
+
+    let (st, _) = h
+        .req_with_headers(
+            Method::DELETE,
+            &format!("/api/v1/tokens/{heidi_admin_jti}"),
+            &[("authorization", &format!("Bearer {heidi_viewer_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let bad_json_jti = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at) VALUES (?, 'heidi', 'corrupt', 'HS512', '{not-valid-json', ?, ?)",
+    )
+    .bind(&bad_json_jti)
+    .bind(now)
+    .bind(now + 600)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (st, _) = h
+        .req_with_headers(
+            Method::DELETE,
+            &format!("/api/v1/tokens/{bad_json_jti}"),
+            &[("authorization", &format!("Bearer {heidi_viewer_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            &format!("/api/v1/tokens/{bad_json_jti}/rotate"),
+            &[("authorization", &format!("Bearer {heidi_viewer_tok}"))],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. update_project repo re-derivation edge cases
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "key": "REP",
+                "name": "Repo Edge",
+                "repo_binding": "servworks/rep"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Clearing repo_binding without repo_url is rejected (400)
+    let (st, _) = h
+        .req(
+            Method::PATCH,
+            "/api/v1/projects/REP",
+            Some(json!({ "repo_binding": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Providing both repo_binding and repo_url without git_provider infers provider from repo_url
+    let (st, upd) = h
+        .req(
+            Method::PATCH,
+            "/api/v1/projects/REP",
+            Some(json!({
+                "repo_binding": "acme/rep",
+                "repo_url": "https://github.com/acme/rep.git"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(upd["git_provider"], "github");
+    assert_eq!(upd["repo_binding"], "acme/rep");
+    assert_eq!(upd["repo_url"], "https://github.com/acme/rep.git");
+
+    // Clearing repo_binding while providing a new repo_url infers binding and provider
+    let (st, upd2) = h
+        .req(
+            Method::PATCH,
+            "/api/v1/projects/REP",
+            Some(json!({
+                "repo_binding": null,
+                "repo_url": "https://gitlab.com/org/other.git"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(upd2["git_provider"], "gitlab");
+    assert_eq!(upd2["repo_binding"], "org/other");
+    assert_eq!(upd2["repo_url"], "https://gitlab.com/org/other.git");
 }

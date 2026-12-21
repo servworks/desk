@@ -185,6 +185,15 @@ impl AppState {
         Ok((jwt, claims))
     }
 
+    pub fn default_token_audience(&self) -> String {
+        self.config
+            .auth
+            .token
+            .as_ref()
+            .and_then(|t| t.audience.clone())
+            .unwrap_or_else(|| "desk".into())
+    }
+
     pub fn sign_token_full(
         &self,
         sub: &str,
@@ -210,13 +219,7 @@ impl AppState {
             .min(max_ttl)
             .max(1);
         let ttl = std::time::Duration::from_secs(ttl_val);
-        let default_aud = self
-            .config
-            .auth
-            .token
-            .as_ref()
-            .and_then(|t| t.audience.clone())
-            .unwrap_or_else(|| "desk".into());
+        let default_aud = self.default_token_audience();
         let auds = match audiences {
             Some(list) if !list.is_empty() => list,
             _ => vec![default_aud],
@@ -447,7 +450,10 @@ pub fn verify_hmac_sha256(secret: &[u8], body: &[u8], header_val: &str) -> bool 
     mac.verify_slice(&provided).is_ok()
 }
 
-pub async fn is_revoked_chain_pool(pool: &SqlitePool, jti: &str) -> Result<bool, sqlx::Error> {
+pub async fn is_revoked_chain_conn(
+    conn: &mut sqlx::SqliteConnection,
+    jti: &str,
+) -> Result<bool, sqlx::Error> {
     if jti.is_empty() {
         return Ok(false);
     }
@@ -460,7 +466,7 @@ pub async fn is_revoked_chain_pool(pool: &SqlitePool, jti: &str) -> Result<bool,
         let row: Option<(Option<i64>, Option<String>)> =
             sqlx::query_as("SELECT revoked_at, parent_jti FROM tokens WHERE jti = ?")
                 .bind(&current)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?;
         match row {
             None => return Ok(false),
@@ -470,6 +476,14 @@ pub async fn is_revoked_chain_pool(pool: &SqlitePool, jti: &str) -> Result<bool,
         }
     }
     Ok(true)
+}
+
+pub async fn is_revoked_chain_pool(pool: &SqlitePool, jti: &str) -> Result<bool, sqlx::Error> {
+    if jti.is_empty() {
+        return Ok(false);
+    }
+    let mut conn = pool.acquire().await?;
+    is_revoked_chain_conn(&mut conn, jti).await
 }
 
 pub async fn revoke_token_cascade(
@@ -482,7 +496,7 @@ pub async fn revoke_token_cascade(
     revoked_at: i64,
 ) -> Result<(), sqlx::Error> {
     let now = unix_now() as i64;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(concat!(
         "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at, revoked_at) ",
         "VALUES (?, ?, ?, ?, '{}', ?, ?, ?) ",
