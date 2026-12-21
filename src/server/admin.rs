@@ -3,12 +3,16 @@ use std::{collections::BTreeMap, path::PathBuf};
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::Subcommand;
-use oath::token::TokenAlg;
+use oath::{
+    claims::{DeskAccess, DeskProjectPermissions},
+    cli::{GlobalArgs, Table, emit_output, print_kv},
+    token::{TokenAlg, write_secret_file},
+};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    auth::{DeskClaims, ProjectPerm},
+    client::config::APP,
     config::ServerConfig,
     db::{connect_sqlite, models::TokenRecord},
     domain::{
@@ -27,8 +31,12 @@ pub enum AdminCommand {
     /// Manage projects directly against SQLite
     #[command(subcommand)]
     Project(AdminProjectCommand),
-    /// Trigger an encrypted S3 backup snapshot
-    Backup,
+    /// Trigger an encrypted S3 backup snapshot (locally or via --remote)
+    Backup {
+        /// Trigger backup remotely via POST /api/v1/admin/backup
+        #[arg(long)]
+        remote: bool,
+    },
     /// Run SQLite migrations and verify database health
     Migrate,
 }
@@ -43,6 +51,7 @@ pub enum AdminTokenCommand {
         out: Option<PathBuf>,
     },
     /// Mint a scoped Servworks PQ JWT token
+    #[command(aliases = ["add", "new"])]
     Create {
         #[arg(long)]
         sub: String,
@@ -58,14 +67,17 @@ pub enum AdminTokenCommand {
         alg: Option<String>,
     },
     /// List registered tokens in SQLite
-    List,
+    #[command(alias = "list")]
+    Ls,
     /// Revoke a token by JTI
+    #[command(aliases = ["rm", "delete", "remove"])]
     Revoke { jti: String },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum AdminProjectCommand {
     /// Create a Git-backed project directly in SQLite
+    #[command(aliases = ["add", "new"])]
     Create {
         key: String,
         name: String,
@@ -83,10 +95,11 @@ pub enum AdminProjectCommand {
         git_ref: String,
     },
     /// List projects
-    List,
+    #[command(alias = "list")]
+    Ls,
 }
 
-pub async fn run_admin(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> {
+pub async fn run_admin(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
     if let AdminCommand::Token(AdminTokenCommand::Keygen { ref alg, ref out }) = cmd {
         let len = match alg.to_ascii_lowercase().as_str() {
             "hs512" => 64,
@@ -97,47 +110,73 @@ pub async fn run_admin(config_path: Option<PathBuf>, cmd: AdminCommand) -> Resul
         rand::fill(&mut raw[..]);
         let encoded = URL_SAFE_NO_PAD.encode(&raw);
         if let Some(path) = out {
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, format!("{encoded}\n"))
+            write_secret_file(path, &format!("{encoded}\n"))
                 .with_context(|| format!("writing key file {}", path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            }
-            eprintln!("Wrote {alg} key to {}", path.display());
-        } else {
-            println!("{encoded}");
+            let val = json!({
+                "alg": alg,
+                "path": path.display().to_string(),
+            });
+            return emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("Algorithm", alg.clone()),
+                        ("Path", path.display().to_string()),
+                    ],
+                    fmt,
+                );
+            });
         }
-        return Ok(());
+        let val = json!({ "alg": alg, "key": encoded });
+        return emit_output(global, &val, |_| println!("{encoded}"));
     }
 
-    let cfg_path = config_path
+    if let AdminCommand::Backup { remote: true } = cmd {
+        let api = global.api_client(APP, "desk").await?;
+        let val = api.post_json("/api/v1/admin/backup", &json!({})).await?;
+        return emit_output(global, &val, |fmt| {
+            print_kv(
+                &[(
+                    "Backup key",
+                    val["backup_key"].as_str().unwrap_or("-").to_owned(),
+                )],
+                fmt,
+            );
+        });
+    }
+
+    let cfg_path = global
+        .config
+        .clone()
+        .or_else(|| std::env::var_os("DESK_SERVER_CONFIG").map(PathBuf::from))
         .ok_or_else(|| anyhow::anyhow!("--config / -f is required for this admin command"))?;
     let cfg = ServerConfig::load_from_path(&cfg_path)?;
     let pool = connect_sqlite(&cfg.database).await?;
 
     match cmd {
         AdminCommand::Migrate => {
-            println!("SQLite migrations applied successfully.");
-            Ok(())
+            let val = json!({ "status": "ok", "database": cfg.database.url });
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("Status", "ok".into()),
+                        ("Database", cfg.database.url.clone()),
+                    ],
+                    fmt,
+                );
+            })
         }
-        AdminCommand::Backup => {
+        AdminCommand::Backup { remote: false } => {
             let backup = cfg
                 .backup
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("[backup.s3] is not configured"))?;
             let key = run_sqlite_backup(&pool, backup).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({ "backup_key": key }))?
-            );
-            Ok(())
+            let val = json!({ "backup_key": key });
+            emit_output(global, &val, |fmt| {
+                print_kv(&[("Backup key", key)], fmt);
+            })
         }
+        AdminCommand::Backup { remote: true } => unreachable!(),
         AdminCommand::Token(AdminTokenCommand::Create {
             sub,
             name,
@@ -159,17 +198,17 @@ pub async fn run_admin(config_path: Option<PathBuf>, cmd: AdminCommand) -> Resul
                 projects.insert(
                     "*".into(),
                     if admin {
-                        ProjectPerm::full()
+                        DeskProjectPermissions::full()
                     } else {
-                        ProjectPerm::member()
+                        DeskProjectPermissions::member()
                     },
                 );
             } else {
                 for p in project {
-                    projects.insert(p, ProjectPerm::member());
+                    projects.insert(p, DeskProjectPermissions::member());
                 }
             }
-            let desk_claims = DeskClaims {
+            let desk_claims = DeskAccess {
                 create_project: admin,
                 projects,
             };
@@ -177,24 +216,43 @@ pub async fn run_admin(config_path: Option<PathBuf>, cmd: AdminCommand) -> Resul
                 .mint_token(&sub, &name, admin, desk_claims, ttl_secs, parsed_alg)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "token": jwt,
-                    "jti": claims.jti,
-                    "sub": claims.sub,
-                    "exp": claims.exp,
-                }))?
-            );
-            Ok(())
+            let val = json!({
+                "token": jwt,
+                "jti": claims.jti,
+                "sub": claims.sub,
+                "exp": claims.exp,
+            });
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("Token", jwt.clone()),
+                        ("JTI", claims.jti.clone()),
+                        ("Subject", claims.sub.clone()),
+                        ("Expires", claims.exp.to_string()),
+                    ],
+                    fmt,
+                );
+            })
         }
-        AdminCommand::Token(AdminTokenCommand::List) => {
+        AdminCommand::Token(AdminTokenCommand::Ls) => {
             let rows: Vec<TokenRecord> =
                 sqlx::query_as("SELECT * FROM tokens ORDER BY created_at DESC")
                     .fetch_all(&pool)
                     .await?;
-            println!("{}", serde_json::to_string_pretty(&rows)?);
-            Ok(())
+            emit_output(global, &rows, |fmt| {
+                let mut t = Table::new(&["JTI", "SUBJECT", "NAME", "ALG", "EXPIRES", "REVOKED"]);
+                for r in &rows {
+                    t.row([
+                        r.jti.as_str(),
+                        r.subject.as_str(),
+                        r.name.as_str(),
+                        r.alg.as_str(),
+                        &r.expires_at.to_string(),
+                        if r.revoked_at.is_some() { "yes" } else { "no" },
+                    ]);
+                }
+                t.print(fmt);
+            })
         }
         AdminCommand::Token(AdminTokenCommand::Revoke { jti }) => {
             let now = oath::token::unix_now() as i64;
@@ -215,11 +273,10 @@ pub async fn run_admin(config_path: Option<PathBuf>, cmd: AdminCommand) -> Resul
                 .execute(&pool)
                 .await?;
             }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({ "revoked": jti }))?
-            );
-            Ok(())
+            let val = json!({ "revoked": jti });
+            emit_output(global, &val, |fmt| {
+                print_kv(&[("Revoked", jti)], fmt);
+            })
         }
         AdminCommand::Token(AdminTokenCommand::Keygen { .. }) => unreachable!(),
         AdminCommand::Project(AdminProjectCommand::Create {
@@ -277,28 +334,47 @@ pub async fn run_admin(config_path: Option<PathBuf>, cmd: AdminCommand) -> Resul
                 .await?;
             }
             tx.commit().await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "id": id,
-                    "key": norm,
-                    "name": name,
-                    "git_provider": normalized.git_provider,
-                    "repo_binding": normalized.repo_binding,
-                    "repo_url": normalized.repo_url,
-                    "storage_mode": storage_mode,
-                    "git_ref": git_ref_norm,
-                }))?
-            );
-            Ok(())
+            let val = json!({
+                "id": id,
+                "key": norm,
+                "name": name,
+                "git_provider": normalized.git_provider,
+                "repo_binding": normalized.repo_binding,
+                "repo_url": normalized.repo_url,
+                "storage_mode": storage_mode,
+                "git_ref": git_ref_norm,
+            });
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("ID", id),
+                        ("Key", norm),
+                        ("Name", name),
+                        ("Provider", normalized.git_provider),
+                        ("Repo", normalized.repo_binding),
+                        ("Storage", storage_mode),
+                    ],
+                    fmt,
+                );
+            })
         }
-        AdminCommand::Project(AdminProjectCommand::List) => {
+        AdminCommand::Project(AdminProjectCommand::Ls) => {
             let rows: Vec<crate::db::models::Project> =
                 sqlx::query_as("SELECT * FROM projects ORDER BY key ASC")
                     .fetch_all(&pool)
                     .await?;
-            println!("{}", serde_json::to_string_pretty(&rows)?);
-            Ok(())
+            emit_output(global, &rows, |fmt| {
+                let mut t = Table::new(&["KEY", "NAME", "STORAGE", "REPO"]);
+                for p in &rows {
+                    t.row([
+                        p.key.as_str(),
+                        p.name.as_str(),
+                        p.storage_mode.as_str(),
+                        p.repo_binding.as_deref().unwrap_or("-"),
+                    ]);
+                }
+                t.print(fmt);
+            })
         }
     }
 }

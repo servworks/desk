@@ -1,57 +1,46 @@
-use std::path::Path;
-
-use anyhow::{Context, Result, bail};
-use oath::client::{ClientConfig, ServerProfile, build_http_client};
-use reqwest::{Client, Method};
+use anyhow::{Context, Result};
+use oath::{
+    cli::GlobalArgs,
+    client::{ApiClient as OathApiClient, HttpApiError, parse_json_response, read_bounded},
+};
+use reqwest::Method;
 use serde_json::Value;
 use url::Url;
 
 use crate::client::config::APP;
 
+#[derive(Clone)]
 pub struct ApiClient {
-    http: Client,
-    base_url: Url,
-    token: Option<String>,
+    inner: OathApiClient,
 }
 
 impl ApiClient {
-    pub fn from_env_or_config(cfg_path: &Path, server_override: Option<&str>) -> Result<Self> {
-        let env_url = std::env::var(APP.env_url())
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let env_tok = std::env::var(APP.env_token())
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let env_srv = std::env::var(APP.env_server())
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+    pub async fn from_global(global: &GlobalArgs) -> Result<Self> {
+        let inner = global.api_client(APP, "desk").await?;
+        Ok(Self { inner })
+    }
 
-        let (base_url, token) = if let Some(u) = env_url {
-            let parsed = Url::parse(&u).with_context(|| format!("invalid DESK_URL {u:?}"))?;
-            (parsed, env_tok)
-        } else {
-            let cfg = ClientConfig::load(cfg_path)?;
-            let name = server_override
-                .map(ToOwned::to_owned)
-                .or(env_srv)
-                .or(cfg.default_server.clone())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("no desk server configured; run `desk login` or set DESK_URL")
-                })?;
-            let profile: &ServerProfile = cfg
-                .servers
-                .get(&name)
-                .ok_or_else(|| anyhow::anyhow!("unknown server profile {name:?}"))?;
-            let tok = env_tok.or(profile.resolved_token()?);
-            (profile.url.clone(), tok)
-        };
+    pub fn inner(&self) -> &OathApiClient {
+        &self.inner
+    }
 
-        let http = build_http_client(std::time::Duration::from_secs(30))?;
-        Ok(Self {
-            http,
-            base_url,
-            token,
-        })
+    pub async fn raw_get_text(&self, path: &str) -> Result<String> {
+        let resp = self
+            .inner
+            .request(Method::GET, path)?
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?;
+        let status = resp.status();
+        let text = read_bounded(resp, 8 * 1024 * 1024).await?;
+        if !status.is_success() {
+            return Err(HttpApiError::from_response(status, text).into());
+        }
+        Ok(text)
+    }
+
+    pub async fn raw_get_json(&self, path: &str) -> Result<Value> {
+        self.inner.get_json(path).await
     }
 
     pub async fn api_json(
@@ -61,11 +50,19 @@ impl ApiClient {
         query: &[(&str, &str)],
         body: Option<Value>,
     ) -> Result<Value> {
-        let text = self.api_text(method, segments, query, body).await?;
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
+        let url = self.build_url(segments, query)?;
+        let mut req = self.inner.http.request(method.clone(), url.clone());
+        if let Some(ref tok) = self.inner.token {
+            req = req.bearer_auth(tok);
         }
-        serde_json::from_str(&text).with_context(|| format!("decoding JSON from {}", self.base_url))
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("{method} {url}"))?;
+        parse_json_response(resp).await
     }
 
     pub async fn api_text(
@@ -76,8 +73,8 @@ impl ApiClient {
         body: Option<Value>,
     ) -> Result<String> {
         let url = self.build_url(segments, query)?;
-        let mut req = self.http.request(method.clone(), url.clone());
-        if let Some(ref tok) = self.token {
+        let mut req = self.inner.http.request(method.clone(), url.clone());
+        if let Some(ref tok) = self.inner.token {
             req = req.bearer_auth(tok);
         }
         if let Some(b) = body {
@@ -88,11 +85,27 @@ impl ApiClient {
             .await
             .with_context(|| format!("{method} {url}"))?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_bounded(resp, 32 * 1024 * 1024).await?;
         if !status.is_success() {
-            bail!("HTTP {status}: {text}");
+            return Err(HttpApiError::from_response(status, text).into());
         }
         Ok(text)
+    }
+
+    pub async fn api_bytes(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Vec<u8>> {
+        let url = self.build_url(segments, query)?;
+        let mut req = self.inner.http.get(url.clone());
+        if let Some(ref tok) = self.inner.token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.with_context(|| format!("GET {url}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = read_bounded(resp, 64 * 1024).await.unwrap_or_default();
+            return Err(HttpApiError::from_response(status, text).into());
+        }
+        let bytes = resp.bytes().await.context("reading response bytes")?;
+        Ok(bytes.to_vec())
     }
 
     pub async fn api_upload_file(
@@ -115,6 +128,7 @@ impl ApiClient {
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
         let mut req = self
+            .inner
             .http
             .post(url.clone())
             .header(
@@ -122,20 +136,38 @@ impl ApiClient {
                 format!("multipart/form-data; boundary={boundary}"),
             )
             .body(body);
-        if let Some(ref tok) = self.token {
+        if let Some(ref tok) = self.inner.token {
             req = req.bearer_auth(tok);
         }
         let resp = req.send().await.with_context(|| format!("POST {url}"))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            bail!("HTTP {status}: {text}");
+        parse_json_response(resp).await
+    }
+
+    pub async fn open_sse_stream(
+        &self,
+        segments: &[&str],
+        query: &[(&str, &str)],
+    ) -> Result<reqwest::Response> {
+        let url = self.build_url(segments, query)?;
+        let mut req = self
+            .inner
+            .http
+            .get(url.clone())
+            .header("accept", "text/event-stream");
+        if let Some(ref tok) = self.inner.token {
+            req = req.bearer_auth(tok);
         }
-        serde_json::from_str(&text).with_context(|| format!("decoding JSON from {url}"))
+        let resp = req.send().await.with_context(|| format!("GET {url}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = read_bounded(resp, 64 * 1024).await.unwrap_or_default();
+            return Err(HttpApiError::from_response(status, text).into());
+        }
+        Ok(resp)
     }
 
     fn build_url(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Url> {
-        let mut url = self.base_url.clone();
+        let mut url = self.inner.base_url.clone();
         {
             let mut path = url
                 .path_segments_mut()
@@ -155,9 +187,4 @@ impl ApiClient {
         }
         Ok(url)
     }
-}
-
-pub fn print_json(val: &Value) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(val)?);
-    Ok(())
 }

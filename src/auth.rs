@@ -6,111 +6,23 @@ use std::{
 use anyhow::Result;
 use axum::http::{HeaderMap, header};
 use oath::{
-    claims::{SERVWORKS_CLAIMS_KEY, ServworksClaims, glob_matches},
+    claims::{DeskAccess, DeskProjectPermissions, SERVWORKS_CLAIMS_KEY, ServworksClaims},
     config::{LoadedProxyAuth, TokenAuthConfig},
     proxy::extract_proxy_identity,
     token::{Claims, TokenVerifier},
 };
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
+use sqlx::SqlitePool;
 
 use crate::{
     db::models::{Project, TicketRow},
     error::ApiError,
 };
-use sqlx::SqlitePool;
 
 pub const SSH_NAMESPACE: &str = "servworks-login:desk";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectPerm {
-    #[serde(default)]
-    pub read: bool,
-    #[serde(default)]
-    pub write: bool,
-    #[serde(default)]
-    pub triage: bool,
-    #[serde(default)]
-    pub admin: bool,
-}
-
-impl ProjectPerm {
-    pub fn full() -> Self {
-        Self {
-            read: true,
-            write: true,
-            triage: true,
-            admin: true,
-        }
-    }
-
-    pub fn member() -> Self {
-        Self {
-            read: true,
-            write: true,
-            triage: true,
-            admin: false,
-        }
-    }
-
-    pub fn merge_or(&mut self, other: &Self) {
-        self.read |= other.read;
-        self.write |= other.write;
-        self.triage |= other.triage;
-        self.admin |= other.admin;
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeskClaims {
-    #[serde(default)]
-    pub create_project: bool,
-    #[serde(default)]
-    pub projects: BTreeMap<String, ProjectPerm>,
-}
-
-impl DeskClaims {
-    pub fn from_servworks(claims: &ServworksClaims) -> Self {
-        claims
-            .extra
-            .get("desk")
-            .and_then(|v| serde_json::from_value::<DeskClaims>(v.clone()).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn into_extra_map(self) -> BTreeMap<String, Value> {
-        let mut map = BTreeMap::new();
-        if let Ok(val) = serde_json::to_value(self) {
-            map.insert("desk".into(), val);
-        }
-        map
-    }
-
-    pub fn project_perm(&self, top_admin: bool, project_key: &str) -> ProjectPerm {
-        if top_admin {
-            return ProjectPerm::full();
-        }
-        let mut merged = ProjectPerm::default();
-        for (pat, perm) in &self.projects {
-            if glob_matches(pat, project_key)
-                || glob_matches(pat, &project_key.to_ascii_uppercase())
-            {
-                merged.merge_or(perm);
-            }
-        }
-        if merged.admin {
-            merged.write = true;
-            merged.triage = true;
-            merged.read = true;
-        } else if merged.write {
-            merged.triage = true;
-            merged.read = true;
-        } else if merged.triage {
-            merged.read = true;
-        }
-        merged
-    }
-}
+pub type DeskClaims = DeskAccess;
+pub type ProjectPerm = DeskProjectPermissions;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthPrincipal {
@@ -118,8 +30,25 @@ pub struct AuthPrincipal {
     pub admin: bool,
     pub auth_method: String,
     pub jti: Option<String>,
+    pub exp: Option<u64>,
+    pub audiences: Vec<String>,
     pub groups: BTreeSet<String>,
-    pub desk: DeskClaims,
+    pub claims: ServworksClaims,
+    pub desk: DeskAccess,
+}
+
+fn expand_implied_perms(mut perm: DeskProjectPermissions) -> DeskProjectPermissions {
+    if perm.admin {
+        perm.write = true;
+        perm.triage = true;
+        perm.read = true;
+    } else if perm.write {
+        perm.triage = true;
+        perm.read = true;
+    } else if perm.triage {
+        perm.read = true;
+    }
+    perm
 }
 
 impl AuthPrincipal {
@@ -127,8 +56,13 @@ impl AuthPrincipal {
         self.admin || self.desk.create_project
     }
 
-    pub fn perm_for_project(&self, key: &str) -> ProjectPerm {
-        self.desk.project_perm(self.admin, key)
+    pub fn perm_for_project(&self, key: &str) -> DeskProjectPermissions {
+        let mut perm = self.desk.project_perms(self.admin, key);
+        let upper = key.to_ascii_uppercase();
+        if upper != key {
+            perm.merge_or(&self.desk.project_perms(self.admin, &upper));
+        }
+        expand_implied_perms(perm)
     }
 
     pub fn require_project_read(&self, key: &str) -> Result<(), ApiError> {
@@ -184,7 +118,7 @@ impl AuthPrincipal {
         &self,
         pool: &SqlitePool,
         project: &Project,
-    ) -> ProjectPerm {
+    ) -> DeskProjectPermissions {
         let mut perm = self.perm_for_project(&project.key);
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT principal, principal_kind, role FROM project_members WHERE project_id = ?",
@@ -204,23 +138,20 @@ impl AuthPrincipal {
                 continue;
             }
             let role_perm = match role.as_str() {
-                "admin" | "maintainer" => ProjectPerm::full(),
-                "member" => ProjectPerm::member(),
-                "reporter" => ProjectPerm {
+                "admin" | "maintainer" => DeskProjectPermissions::full(),
+                "member" => DeskProjectPermissions::member(),
+                "reporter" => DeskProjectPermissions {
                     read: true,
                     write: true,
                     triage: false,
                     admin: false,
                 },
-                "viewer" => ProjectPerm {
-                    read: true,
-                    ..Default::default()
-                },
-                _ => ProjectPerm::default(),
+                "viewer" => DeskProjectPermissions::viewer(),
+                _ => DeskProjectPermissions::default(),
             };
             perm.merge_or(&role_perm);
         }
-        perm
+        expand_implied_perms(perm)
     }
 
     /// Checks whether the principal can view a ticket (enforcing `security_level = 'restricted'`).
@@ -261,13 +192,23 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub fn principal_from_claims(claims: &Claims) -> AuthPrincipal {
-    let desk = DeskClaims::from_servworks(&claims.servworks);
+    let desk = claims.servworks.desk_access();
+    let mut normalized_claims = claims.servworks.clone();
+    normalized_claims.desk = Some(desk.clone());
+    normalized_claims.extra.remove("desk");
     AuthPrincipal {
         sub: claims.sub.clone(),
         admin: claims.servworks.admin,
         auth_method: "bearer".into(),
         jti: Some(claims.jti.clone()),
+        exp: Some(claims.exp),
+        audiences: claims
+            .aud
+            .as_ref()
+            .map(oath::claims::Audience::to_vec)
+            .unwrap_or_default(),
         groups: BTreeSet::new(),
+        claims: normalized_claims,
         desk,
     }
 }
@@ -286,27 +227,33 @@ pub fn resolve_proxy_principal(
     let admin = id.admin || groups.contains("admin") || groups.contains("desk_admin");
     let mut projects = BTreeMap::new();
     let perm = if admin {
-        ProjectPerm::full()
+        DeskProjectPermissions::full()
     } else if groups.contains("desk_viewer") && !groups.contains("desk_member") {
-        ProjectPerm {
-            read: true,
-            ..Default::default()
-        }
+        DeskProjectPermissions::viewer()
     } else {
-        ProjectPerm::member()
+        DeskProjectPermissions::member()
     };
     projects.insert("*".into(), perm);
     let create_project = admin || !groups.contains("desk_viewer");
+    let desk = DeskAccess {
+        create_project,
+        projects,
+    };
+    let claims = ServworksClaims {
+        admin,
+        desk: Some(desk.clone()),
+        ..Default::default()
+    };
     Ok(Some(AuthPrincipal {
         sub: id.sub,
         admin,
         auth_method: "proxy".into(),
         jti: None,
+        exp: None,
+        audiences: vec!["desk".into()],
         groups,
-        desk: DeskClaims {
-            create_project,
-            projects,
-        },
+        claims,
+        desk,
     }))
 }
 

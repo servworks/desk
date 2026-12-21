@@ -53,6 +53,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/ssh/challenge", post(auth_api::ssh_challenge))
         .route("/auth/ssh/verify", post(auth_api::ssh_verify))
         .route(
+            "/tokens",
+            get(auth_api::list_tokens).post(auth_api::create_token),
+        )
+        .route(
+            "/tokens/{jti}",
+            get(auth_api::get_token).delete(auth_api::revoke_token),
+        )
+        .route("/tokens/{jti}/rotate", post(auth_api::rotate_token))
+        .route("/admin/backup", post(auth_api::admin_backup))
+        .route(
             "/internal/revocations",
             post(auth_api::receive_revocation_webhook),
         )

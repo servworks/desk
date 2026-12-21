@@ -1,5 +1,10 @@
-pub mod commands;
 pub mod config;
 pub mod http;
+pub mod integration;
 pub mod login;
+pub mod plan;
+pub mod project;
 pub mod ssh_key;
+pub mod ticket;
+pub mod token;
+pub mod workspace;

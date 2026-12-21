@@ -1329,3 +1329,443 @@ async fn git_backed_projects_strict_enforcement_and_orphan_ref_sync() {
         .await;
     assert_eq!(st, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn auth_cli_login_exchange_preserves_admin_and_desk_access() {
+    let h = TestHarness::new().await;
+
+    // whoami returns standard fields including service and exp
+    let (st, who) = h.req(Method::GET, "/api/v1/auth/whoami", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(who["sub"], "alice");
+    assert_eq!(who["admin"], true);
+    assert_eq!(who["service"], "desk");
+    assert!(who["jti"].is_string());
+    assert!(who["exp"].is_u64());
+    assert!(who["groups"].is_array());
+
+    // cli_login accepts `callback` (oath::client::run_web_login standard)
+    let state_cb = "state-callback-0123456789abcdef";
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/v1/auth/cli-login?callback=http%3A%2F%2F127.0.0.1%3A9999%2Fcallback&state={state_cb}"
+        ))
+        .header("authorization", format!("Bearer {}", h.admin_token))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let loc = resp.headers().get("location").unwrap().to_str().unwrap();
+    let parsed_loc = url::Url::parse(loc).unwrap();
+    let code_cb = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+
+    // cli_exchange preserves admin=true and DeskAccess claims
+    let (st, ex) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/auth/cli-exchange",
+            &[],
+            Some(json!({ "code": code_cb, "state": state_cb })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let web_tok = ex["token"].as_str().unwrap();
+    let (st, who_web) = h
+        .req_with_headers(
+            Method::GET,
+            "/api/v1/auth/whoami",
+            &[("authorization", &format!("Bearer {web_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(who_web["sub"], "alice");
+    assert_eq!(who_web["admin"], true);
+    assert_eq!(who_web["desk"]["create_project"], true);
+
+    // cli_login also accepts legacy `redirect_uri` alias
+    let state_redir = "state-redirect-0123456789abcdef";
+    let mut req2 = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/v1/auth/cli-login?redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&state={state_redir}"
+        ))
+        .header("authorization", format!("Bearer {}", h.admin_token))
+        .body(Body::empty())
+        .unwrap();
+    req2.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let resp2 = h.app.clone().oneshot(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::TEMPORARY_REDIRECT);
+    let loc2 = resp2.headers().get("location").unwrap().to_str().unwrap();
+    let parsed_loc2 = url::Url::parse(loc2).unwrap();
+    let code_redir = parsed_loc2
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+    let (st, ex2) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/auth/cli-exchange",
+            &[],
+            Some(json!({ "code": code_redir, "state": state_redir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ex2["token"].is_string());
+}
+
+#[tokio::test]
+async fn tokens_crud_rbac_and_ssh_verify_parent_jti_revocation_cascade() {
+    let h = TestHarness::new().await;
+
+    // 1. Admin creates a scoped non-admin token via POST /api/v1/tokens
+    let (st, created) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({
+                "sub": "bob",
+                "name": "bob-scoped",
+                "ttl_seconds": 1800,
+                "claims": {
+                    "admin": false,
+                    "desk": {
+                        "create_project": false,
+                        "projects": {
+                            "ENG": { "read": true, "triage": false, "write": false, "admin": false }
+                        }
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "create token failed: {created}");
+    let bob_tok = created["token"].as_str().unwrap().to_owned();
+    let bob_jti = created["jti"].as_str().unwrap().to_owned();
+
+    // 2. GET /api/v1/tokens and GET /api/v1/tokens/{jti}
+    let (st, listed) = h
+        .req_with_headers(
+            Method::GET,
+            "/api/v1/tokens",
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(listed["tokens"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["tokens"][0]["jti"], bob_jti);
+
+    let (st, got) = h
+        .req_with_headers(
+            Method::GET,
+            &format!("/api/v1/tokens/{bob_jti}"),
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(got["subject"], "bob");
+
+    // 3. Non-admin cannot mint an escalated token or escalated SSH key
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/tokens",
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            Some(json!({
+                "admin": true,
+                "name": "escalate"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Generate an ed25519 SSH keypair for bob
+    let key_dir = tempfile::tempdir().unwrap();
+    let priv_path = key_dir.path().join("id_ed25519");
+    let pub_path = key_dir.path().join("id_ed25519.pub");
+    let keygen = std::process::Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-f"])
+        .arg(&priv_path)
+        .output()
+        .expect("ssh-keygen must be available");
+    assert!(keygen.status.success());
+    let pub_key = std::fs::read_to_string(&pub_path)
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    // Escalated SSH key registration rejected for bob (trying to gain write on ENG or create_project)
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/auth/ssh-keys",
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            Some(json!({
+                "name": "escalated-key",
+                "public_key": pub_key,
+                "claims": {
+                    "admin": false,
+                    "desk": {
+                        "create_project": true,
+                        "projects": { "ENG": { "read": true, "write": true } }
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Valid subset SSH key registration succeeds and records parent_jti + expires_at
+    let (st, ssh_rec) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/auth/ssh-keys",
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            Some(json!({
+                "name": "bob-laptop",
+                "public_key": pub_key,
+                "audiences": ["desk"],
+                "claims": {
+                    "admin": false,
+                    "desk": {
+                        "create_project": false,
+                        "projects": { "ENG": { "read": true } }
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "add ssh key failed: {ssh_rec}");
+    assert_eq!(ssh_rec["parent_jti"], bob_jti);
+    assert!(ssh_rec["expires_at"].is_i64());
+
+    // Helper to run challenge + sign + verify
+    let sign_challenge = |challenge: &str, ns: &str| -> String {
+        let msg_path = key_dir.path().join("msg.txt");
+        let sig_path = key_dir.path().join("msg.txt.sig");
+        let _ = std::fs::remove_file(&sig_path);
+        std::fs::write(&msg_path, challenge.as_bytes()).unwrap();
+        let status = std::process::Command::new("ssh-keygen")
+            .args(["-Y", "sign", "-f"])
+            .arg(&priv_path)
+            .args(["-n", ns])
+            .arg(&msg_path)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read_to_string(&sig_path).unwrap()
+    };
+
+    // 4. ssh_verify succeeds while parent_jti is active and preserves capped perms (no create_project!)
+    let (st, ch1) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/auth/ssh/challenge",
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let sig1 = sign_challenge(
+        ch1["challenge"].as_str().unwrap(),
+        ch1["namespace"].as_str().unwrap(),
+    );
+    let (st, ver1) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/auth/ssh/verify",
+            &[],
+            Some(json!({
+                "challenge_id": ch1["challenge_id"],
+                "public_key": pub_key,
+                "signature": sig1,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "ssh verify failed: {ver1}");
+    let ssh_tok = ver1["token"].as_str().unwrap();
+    let (st, ssh_who) = h
+        .req_with_headers(
+            Method::GET,
+            "/api/v1/auth/whoami",
+            &[("authorization", &format!("Bearer {ssh_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ssh_who["sub"], "bob");
+    assert_eq!(ssh_who["admin"], false);
+    assert_eq!(ssh_who["desk"]["create_project"], false);
+    assert_eq!(ssh_who["desk"]["projects"]["ENG"]["read"], true);
+    assert_eq!(ssh_who["desk"]["projects"]["ENG"]["write"], false);
+
+    // 5. Rotate bob's parent token via POST /api/v1/tokens/{jti}/rotate -> old jti is revoked!
+    let (st, rotated) = h
+        .req_with_headers(
+            Method::POST,
+            &format!("/api/v1/tokens/{bob_jti}/rotate"),
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "rotate failed: {rotated}");
+    assert_eq!(rotated["rotated_from"], bob_jti);
+    let new_bob_jti = rotated["jti"].as_str().unwrap().to_owned();
+    let new_bob_tok = rotated["token"].as_str().unwrap().to_owned();
+
+    // 6. Because parent_jti (bob_jti) is now revoked, ssh_verify MUST reject with 401!
+    let (st, ch2) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/auth/ssh/challenge",
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let sig2 = sign_challenge(
+        ch2["challenge"].as_str().unwrap(),
+        ch2["namespace"].as_str().unwrap(),
+    );
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/auth/ssh/verify",
+            &[],
+            Some(json!({
+                "challenge_id": ch2["challenge_id"],
+                "public_key": pub_key,
+                "signature": sig2,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 7. DELETE /api/v1/tokens/{new_bob_jti} revokes replacement token
+    let (st, _) = h
+        .req_with_headers(
+            Method::DELETE,
+            &format!("/api/v1/tokens/{new_bob_jti}"),
+            &[("authorization", &format!("Bearer {new_bob_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .req_with_headers(
+            Method::GET,
+            "/api/v1/auth/whoami",
+            &[("authorization", &format!("Bearer {new_bob_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 8. POST /api/v1/admin/backup requires admin and returns 503 when backup.s3 is unconfigured
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/admin/backup",
+            &[("authorization", &format!("Bearer {ssh_tok}"))],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = h
+        .req(Method::POST, "/api/v1/admin/backup", Some(json!({})))
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 9. GET /api/v1/schema lists new endpoints
+    let (st, schema) = h.req(Method::GET, "/api/v1/schema", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(schema["paths"]["/api/v1/tokens"].is_object());
+    assert!(schema["paths"]["/api/v1/tokens/{jti}"].is_object());
+    assert!(schema["paths"]["/api/v1/tokens/{jti}/rotate"].is_object());
+    assert!(schema["paths"]["/api/v1/admin/backup"].is_object());
+}
+
+#[test]
+fn cli_zero_secrets_in_xdg_config_home_and_valid_json_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_home = tmp.path().join("xdg-config");
+    let state_home = tmp.path().join("xdg-state");
+    let runtime_dir = tmp.path().join("xdg-runtime");
+    let bin = env!("CARGO_BIN_EXE_desk");
+
+    // 1. `desk --json auth login` writes config under XDG_CONFIG_HOME with ZERO tokens,
+    //    and stores the secret strictly under XDG_STATE_HOME/oath/tokens.toml.
+    let secret_tok = "eyJhbGciOiJIUzUxMiJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMH0.sig";
+    let login_out = std::process::Command::new(bin)
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .env("XDG_STATE_HOME", &state_home)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("DESK_TOKEN", secret_tok)
+        .args([
+            "--json",
+            "auth",
+            "login",
+            "local",
+            "http://127.0.0.1:8070",
+            "--set-default",
+        ])
+        .output()
+        .expect("running desk auth login");
+    assert!(
+        login_out.status.success(),
+        "login failed: {}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+    let login_json: Value = serde_json::from_slice(&login_out.stdout)
+        .expect("desk --json auth login must output valid JSON");
+    assert_eq!(login_json["profile"], "local");
+    assert_eq!(login_json["authenticated"], true);
+
+    let config_file = cfg_home.join("desk/config.toml");
+    let config_raw = std::fs::read_to_string(&config_file).unwrap();
+    assert!(
+        !config_raw.contains(secret_tok),
+        "secret token leaked into XDG_CONFIG_HOME: {config_raw}"
+    );
+    let state_file = state_home.join("oath/tokens.toml");
+    assert!(state_file.exists(), "state token file must exist");
+    let state_raw = std::fs::read_to_string(&state_file).unwrap();
+    assert!(state_raw.contains(secret_tok));
+
+    // 2. `desk --json auth profile ls` outputs valid JSON
+    let prof_out = std::process::Command::new(bin)
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .env("XDG_STATE_HOME", &state_home)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .args(["--json", "auth", "profile", "ls"])
+        .output()
+        .unwrap();
+    assert!(prof_out.status.success());
+    let prof_json: Value = serde_json::from_slice(&prof_out.stdout)
+        .expect("desk --json auth profile ls must output valid JSON");
+    assert_eq!(prof_json.as_array().unwrap().len(), 1);
+    assert_eq!(prof_json[0]["name"], "local");
+
+    // 3. `desk --json admin token keygen` outputs valid JSON
+    let kg_out = std::process::Command::new(bin)
+        .args(["--json", "admin", "token", "keygen", "--alg", "hs512"])
+        .output()
+        .unwrap();
+    assert!(kg_out.status.success());
+    let kg_json: Value = serde_json::from_slice(&kg_out.stdout)
+        .expect("desk --json admin token keygen must output valid JSON");
+    assert_eq!(kg_json["alg"], "hs512");
+    assert!(kg_json["key"].as_str().is_some_and(|s| !s.is_empty()));
+}

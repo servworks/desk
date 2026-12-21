@@ -18,7 +18,7 @@ doc = false
 
 [dependencies]
 # Shared Servworks Auth, PQ JWS, Proxy Auth, Flows, PQ TLS, S3 & CLI Config
-oath = { git = "https://github.com/servworks/gate.git", tag = "v0.3.4", features = ["full"] }
+oath = { path = "../gate/oath", features = ["full"] }
 
 # HTTP, Async & TLS
 axum = { version = "0.8", features = ["http2", "macros", "multipart"] }

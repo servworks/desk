@@ -531,6 +531,11 @@ pub struct SshKeyRecord {
     pub name: String,
     pub fingerprint: String,
     pub public_key: String,
+    pub admin: i64,
+    pub claims_json: String,
+    pub audiences_json: String,
+    pub parent_jti: Option<String>,
+    pub expires_at: Option<i64>,
     pub created_at: String,
     pub last_used_at: Option<String>,
 }

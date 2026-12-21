@@ -5,7 +5,7 @@ use axum::http::HeaderMap;
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use oath::{
-    claims::ServworksClaims,
+    claims::{DeskAccess, ServworksClaims},
     config::LoadedProxyAuth,
     flows::AuthFlows,
     jwks::JwksCache,
@@ -19,10 +19,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    auth::{
-        AuthPrincipal, DeskClaims, extract_bearer_token, principal_from_claims,
-        resolve_proxy_principal,
-    },
+    auth::{AuthPrincipal, extract_bearer_token, principal_from_claims, resolve_proxy_principal},
     config::ServerConfig,
     domain::events::EventBus,
     error::{ApiError, ApiResult},
@@ -31,6 +28,14 @@ use crate::{
 };
 
 type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Clone)]
+pub struct WebLoginScope {
+    pub admin: bool,
+    pub desk: DeskAccess,
+    pub claims: ServworksClaims,
+    pub audiences: Vec<String>,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -43,7 +48,7 @@ pub struct AppState {
     pub verifier: Option<Arc<TokenVerifier>>,
     pub jwks: Option<JwksCache>,
     pub proxy: Option<Arc<LoadedProxyAuth>>,
-    pub flows: AuthFlows<DeskClaims>,
+    pub flows: AuthFlows<WebLoginScope>,
     pub revocation_webhook_secret: Option<Zeroizing<String>>,
     pub git_webhook_secret: Option<Zeroizing<String>>,
     pub cast_webhook_secret: Option<Zeroizing<String>>,
@@ -159,32 +164,67 @@ impl AppState {
         sub: &str,
         name: &str,
         admin: bool,
-        desk_claims: DeskClaims,
+        desk_claims: DeskAccess,
         ttl_secs: Option<u64>,
         alg: Option<TokenAlg>,
     ) -> ApiResult<(String, Claims)> {
+        let servworks = ServworksClaims {
+            admin,
+            desk: Some(desk_claims),
+            ..Default::default()
+        };
+        let (jwt, claims, _) = self
+            .mint_token_full(sub, name, servworks, None, ttl_secs, alg)
+            .await?;
+        Ok((jwt, claims))
+    }
+
+    pub async fn mint_token_full(
+        &self,
+        sub: &str,
+        name: &str,
+        mut servworks: ServworksClaims,
+        audiences: Option<Vec<String>>,
+        ttl_secs: Option<u64>,
+        alg: Option<TokenAlg>,
+    ) -> ApiResult<(String, Claims, TokenAlg)> {
         let verifier = self
             .verifier
             .as_ref()
             .ok_or_else(|| ApiError::Unavailable("token signing key not configured".into()))?;
         let now = unix_now();
-        let ttl =
-            std::time::Duration::from_secs(ttl_secs.unwrap_or(self.default_token_ttl_secs).max(60));
-        let aud = self
+        let max_ttl = self
+            .config
+            .auth
+            .token
+            .as_ref()
+            .map(|t| t.max_ttl.as_secs().max(60))
+            .unwrap_or(365 * 86_400);
+        let ttl_val = ttl_secs
+            .unwrap_or(self.default_token_ttl_secs)
+            .min(max_ttl)
+            .max(1);
+        let ttl = std::time::Duration::from_secs(ttl_val);
+        let default_aud = self
             .config
             .auth
             .token
             .as_ref()
             .and_then(|t| t.audience.clone())
             .unwrap_or_else(|| "desk".into());
-
-        let servworks = ServworksClaims {
-            admin,
-            extra: desk_claims.into_extra_map(),
-            ..Default::default()
+        let auds = match audiences {
+            Some(list) if !list.is_empty() => list,
+            _ => vec![default_aud],
         };
+
+        if servworks.desk.is_none() && servworks.extra.contains_key("desk") {
+            let decoded = servworks.desk_access();
+            servworks.desk = Some(decoded);
+        }
+        servworks.extra.remove("desk");
+
         let (jwt, claims, effective_alg) = verifier
-            .issue(sub.to_owned(), ttl, vec![aud], servworks, alg)
+            .issue(sub.to_owned(), ttl, auds, servworks, alg)
             .map_err(|e| ApiError::Unavailable(e.to_string()))?;
 
         let scopes_json = serde_json::to_string(&claims.servworks).unwrap_or_else(|_| "{}".into());
@@ -201,7 +241,7 @@ impl AppState {
         .execute(&self.pool)
         .await?;
 
-        Ok((jwt, claims))
+        Ok((jwt, claims, effective_alg))
     }
 
     pub async fn record_activity(

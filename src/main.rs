@@ -1,24 +1,25 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::Result;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
-use reqwest::Method;
-use url::Url;
+use oath::cli::{
+    AuthLoginArgs, AuthLogoutArgs, GlobalArgs, emit_output, exit_code_for_error, print_completions,
+    print_kv, run_standard_login, run_standard_logout,
+};
+use serde_json::json;
 
 use desk::{
+    auth::SSH_NAMESPACE,
     client::{
-        commands::{
-            ApiCommand, ComponentCommand, CycleCommand, MilestoneCommand, ProjectCommand,
-            TicketCommand, WorklogCommand, run_attach, run_attachments, run_clone, run_comment,
-            run_component, run_cycle, run_edit_ticket, run_export, run_import, run_link,
-            run_list_tickets, run_milestone, run_move_project, run_move_ticket, run_new_ticket,
-            run_project, run_report, run_start_ticket, run_view_ticket, run_watch, run_worklog,
-        },
-        config::default_config_path,
-        http::{ApiClient, print_json},
-        login::{LoginArgs, run_login, run_use, run_whoami},
-        ssh_key::{SshKeyCommand, run as run_ssh_key},
+        config::APP,
+        http::ApiClient,
+        integration::{self, IntegrationCommand},
+        login::{self, AuthCommand},
+        plan::{self, PlanCommand},
+        project::{self, ProjectCommand},
+        ticket::{self, TicketCommand},
+        workspace::{self, WorkspaceCommand},
     },
     observability::init_tracing,
     server::{
@@ -34,334 +35,230 @@ use desk::{
     about = "Servworks project management, ticketing, cycles, and roadmaps server & CLI"
 )]
 struct Cli {
-    /// Output machine-readable JSON
-    #[arg(long, global = true)]
-    json: bool,
-    /// Override server profile name
-    #[arg(long, global = true)]
-    server: Option<String>,
-    /// Override client config path
-    #[arg(long, global = true)]
-    client_config: Option<PathBuf>,
+    #[command(flatten)]
+    global: GlobalArgs,
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ServeMode {
+    Monolithic,
+    #[value(name = "check-config")]
+    CheckConfig,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Start the desk HTTP/TLS server
     Serve {
-        #[arg(short = 'f', long = "config", default_value = "/etc/desk/server.toml")]
-        config: PathBuf,
-        #[arg(long, default_value = "monolithic")]
-        mode: String,
+        #[arg(long, value_enum, default_value_t = ServeMode::Monolithic)]
+        mode: ServeMode,
     },
     /// Server-side administration commands
     Admin {
-        #[arg(short = 'f', long = "config")]
-        config: Option<PathBuf>,
         #[command(subcommand)]
         command: AdminCommand,
     },
-    /// Authenticate and store a server profile
-    Login {
-        name: String,
-        url: Url,
-        token: Option<String>,
-        #[arg(long)]
-        web: bool,
-        #[arg(long)]
-        ssh: bool,
-        #[arg(short = 'i', long)]
-        identity: Option<PathBuf>,
-        #[arg(long)]
-        insecure_http: bool,
-        #[arg(long)]
-        issuer: Option<String>,
-        #[arg(long)]
-        set_default: bool,
+    /// Authentication, profiles, tokens, SSH keys, and secret migration
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
     },
-    /// Switch the default server profile
-    Use { name: String },
-    /// Show authenticated identity
+    /// Manage projects, workflows, fields, templates, automations, and reports
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
+    /// Manage tickets, triage, comments, checklists, links, attachments, and worklogs
+    Ticket {
+        #[command(subcommand)]
+        command: TicketCommand,
+    },
+    /// Manage cycles and milestones
+    Plan {
+        #[command(subcommand)]
+        command: PlanCommand,
+    },
+    /// Manage inbox notifications, saved views, dashboards, and live events
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommand,
+    },
+    /// Manage Git accounts, outbound webhooks, and sibling integrations
+    Integration {
+        #[command(subcommand)]
+        command: IntegrationCommand,
+    },
+    /// System health, OpenAPI schema, and shell completions
+    System {
+        #[command(subcommand)]
+        command: SystemCommand,
+    },
+    #[command(hide = true)]
+    Login(AuthLoginArgs),
+    #[command(hide = true)]
+    Logout(AuthLogoutArgs),
+    #[command(hide = true)]
     Whoami,
-    /// Manage SSH keys for `desk login --ssh`
-    #[command(subcommand)]
-    SshKey(SshKeyCommand),
-    /// Manage projects
-    #[command(subcommand)]
-    Project(ProjectCommand),
-    /// List or search tickets using DQL
-    Ls {
-        #[arg(short, long)]
-        project: Option<String>,
-        #[arg(long)]
-        mine: bool,
-        query: Vec<String>,
-    },
-    /// Create a new ticket
-    New {
-        project: String,
-        title: String,
-        #[arg(long, default_value = "task")]
-        kind: String,
-        #[arg(long, default_value = "medium")]
-        priority: String,
-        #[arg(long)]
-        state: Option<String>,
-        #[arg(long)]
-        assignee: Option<String>,
-        #[arg(long)]
-        parent: Option<String>,
-        #[arg(long = "label")]
-        labels: Vec<String>,
-        #[arg(long)]
-        body: Option<String>,
-    },
-    /// View a ticket
-    View { key: String },
-    /// Edit ticket fields
-    Edit {
-        key: String,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        state: Option<String>,
-        #[arg(long)]
-        priority: Option<String>,
-        #[arg(long)]
-        assignee: Option<String>,
-        #[arg(long)]
-        cycle: Option<String>,
-        #[arg(long)]
-        milestone: Option<String>,
-    },
-    /// Move a ticket to a workflow state
-    Move { key: String, state: String },
-    /// Start working on a ticket (in-progress + assign @me + git/jj snippet)
-    Start { key: String },
-    /// Add a comment to a ticket
-    Comment { key: String, text: String },
-    /// Create a typed issue link
-    Link {
-        key: String,
-        #[arg(long)]
-        blocks: Option<String>,
-        #[arg(long)]
-        relates: Option<String>,
-        #[arg(long)]
-        duplicates: Option<String>,
-    },
-    /// Ticket subcommands (e.g. `desk ticket context PROJ-1`)
-    #[command(subcommand)]
-    Ticket(TicketCommand),
-    /// Manage cycles / sprints
-    #[command(subcommand)]
-    Cycle(CycleCommand),
-    /// Manage milestones & release changelogs
-    #[command(subcommand)]
-    Milestone(MilestoneCommand),
-    /// List triage queue for a project
-    Triage { project: String },
-    /// Watch a ticket for notifications
-    Watch { key: String },
-    /// Stop watching a ticket
-    Unwatch { key: String },
-    /// Log or list time worked on a ticket
-    #[command(subcommand)]
-    Worklog(WorklogCommand),
-    /// Manage project components
-    #[command(subcommand)]
-    Component(ComponentCommand),
-    /// Clone an existing ticket
-    Clone {
-        key: String,
-        #[arg(long)]
-        subtasks: bool,
-    },
-    /// Move a ticket to another project (retains old-key redirect alias)
-    MoveProject { key: String, target_project: String },
-    /// Fetch agile report JSON (burndown|burnup|velocity|cfd|cycle-time|created-vs-resolved)
-    Report { project: String, kind: String },
-    /// Import tickets from Desk JSON, CSV, or Jira JSON
-    Import {
-        project: String,
-        file: PathBuf,
-        #[arg(long, default_value = "json")]
-        format: String,
-    },
-    /// Export project tickets as CSV or JSON
-    Export {
-        project: String,
-        #[arg(long, default_value = "json")]
-        format: String,
-        #[arg(short, long)]
-        query: Option<String>,
-    },
-    /// Upload a file attachment to a ticket
-    Attach { key: String, file: PathBuf },
-    /// List attachments on a ticket
-    Attachments { key: String },
-    /// Inspect API schema
-    #[command(subcommand)]
-    Api(ApiCommand),
-    /// Generate shell completions
+    #[command(name = "gen-completions", hide = true)]
     GenCompletions { shell: Shell },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    init_tracing();
-    let cli = Cli::parse();
+#[derive(Debug, Subcommand)]
+enum SystemCommand {
+    /// Check server health (/healthz and /readyz)
+    Health,
+    /// Fetch OpenAPI 3.1 schema (/api/v1/schema)
+    Schema,
+    /// Generate shell completions
+    Completions { shell: Shell },
+}
 
+async fn run(cli: Cli) -> Result<()> {
+    if let Commands::GenCompletions { shell }
+    | Commands::System {
+        command: SystemCommand::Completions { shell },
+    } = cli.command
+    {
+        print_completions::<Cli>("desk", shell);
+        return Ok(());
+    }
+
+    if matches!(cli.command, Commands::Serve { .. }) {
+        init_tracing();
+    }
+
+    let g = &cli.global;
     match cli.command {
-        Commands::Serve { config, mode } => {
-            let check = mode.eq_ignore_ascii_case("check-config");
-            run_serve(config, check).await
+        Commands::Serve { mode } => {
+            let cfg_path = g
+                .config
+                .clone()
+                .or_else(|| std::env::var_os("DESK_SERVER_CONFIG").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("/etc/desk/server.toml"));
+            run_serve(cfg_path, matches!(mode, ServeMode::CheckConfig)).await
         }
-        Commands::Admin { config, command } => run_admin(config, command).await,
-        Commands::GenCompletions { shell } => {
-            let mut cmd = Cli::command();
-            clap_complete::generate(shell, &mut cmd, "desk", &mut std::io::stdout());
-            Ok(())
+        Commands::Admin { command } => run_admin(g, command).await,
+        Commands::Auth { command } => login::run_auth(g, command).await,
+        Commands::Project { command } => {
+            let api = ApiClient::from_global(g).await?;
+            project::run(&api, g, command).await
         }
-        Commands::Login {
-            name,
-            url,
-            token,
-            web,
-            ssh,
-            identity,
-            insecure_http,
-            issuer,
-            set_default,
-        } => {
-            let cfg_path = match cli.client_config {
-                Some(p) => p,
-                None => default_config_path()?,
-            };
-            run_login(
-                &cfg_path,
-                LoginArgs {
-                    name,
-                    url,
-                    token,
-                    web,
-                    ssh,
-                    identity,
-                    insecure_http,
-                    issuer,
-                    set_default,
-                },
-            )
-            .await
+        Commands::Ticket { command } => {
+            let api = ApiClient::from_global(g).await?;
+            ticket::run(&api, g, command).await
         }
-        Commands::Use { name } => {
-            let cfg_path = match cli.client_config {
-                Some(p) => p,
-                None => default_config_path()?,
-            };
-            run_use(&cfg_path, &name)
+        Commands::Plan { command } => {
+            let api = ApiClient::from_global(g).await?;
+            plan::run(&api, g, command).await
         }
-        other => {
-            let cfg_path = match cli.client_config {
-                Some(p) => p,
-                None => default_config_path()?,
-            };
-            let api = ApiClient::from_env_or_config(&cfg_path, cli.server.as_deref())?;
-            match other {
-                Commands::Whoami => run_whoami(&api).await,
-                Commands::SshKey(cmd) => run_ssh_key(&api, cmd).await,
-                Commands::Project(cmd) => run_project(&api, cmd, cli.json).await,
-                Commands::Ls {
-                    project,
-                    mine,
-                    query,
-                } => run_list_tickets(&api, project, mine, query, cli.json).await,
-                Commands::New {
-                    project,
-                    title,
-                    kind,
-                    priority,
-                    state,
-                    assignee,
-                    parent,
-                    labels,
-                    body,
-                } => {
-                    run_new_ticket(
-                        &api, project, title, kind, priority, state, assignee, parent, labels,
-                        body, cli.json,
-                    )
+        Commands::Workspace { command } => {
+            let api = ApiClient::from_global(g).await?;
+            workspace::run(&api, g, command).await
+        }
+        Commands::Integration { command } => {
+            let api = ApiClient::from_global(g).await?;
+            integration::run(&api, g, command).await
+        }
+        Commands::System { command } => match command {
+            SystemCommand::Health => {
+                let api = ApiClient::from_global(g).await?;
+                let health = api.raw_get_text("/healthz").await?.trim().to_owned();
+                let ready = api
+                    .raw_get_json("/readyz")
                     .await
-                }
-                Commands::View { key } => run_view_ticket(&api, key, cli.json).await,
-                Commands::Edit {
-                    key,
-                    title,
-                    state,
-                    priority,
-                    assignee,
-                    cycle,
-                    milestone,
-                } => {
-                    run_edit_ticket(
-                        &api, key, title, state, priority, assignee, cycle, milestone, cli.json,
-                    )
-                    .await
-                }
-                Commands::Move { key, state } => run_move_ticket(&api, key, state, cli.json).await,
-                Commands::Start { key } => run_start_ticket(&api, key, cli.json).await,
-                Commands::Comment { key, text } => run_comment(&api, key, text, cli.json).await,
-                Commands::Link {
-                    key,
-                    blocks,
-                    relates,
-                    duplicates,
-                } => run_link(&api, key, blocks, relates, duplicates, cli.json).await,
-                Commands::Ticket(TicketCommand::Context { key }) => {
-                    let val = api
-                        .api_json(Method::GET, &["tickets", &key, "context"], &[], None)
-                        .await?;
-                    print_json(&val)
-                }
-                Commands::Cycle(cmd) => run_cycle(&api, cmd, cli.json).await,
-                Commands::Milestone(cmd) => run_milestone(&api, cmd, cli.json).await,
-                Commands::Triage { project } => {
-                    let val = api
-                        .api_json(Method::GET, &["projects", &project, "triage"], &[], None)
-                        .await?;
-                    print_json(&val)
-                }
-                Commands::Watch { key } => run_watch(&api, key, false).await,
-                Commands::Unwatch { key } => run_watch(&api, key, true).await,
-                Commands::Worklog(cmd) => run_worklog(&api, cmd, cli.json).await,
-                Commands::Component(cmd) => run_component(&api, cmd, cli.json).await,
-                Commands::Clone { key, subtasks } => run_clone(&api, key, subtasks).await,
-                Commands::MoveProject {
-                    key,
-                    target_project,
-                } => run_move_project(&api, key, target_project).await,
-                Commands::Report { project, kind } => run_report(&api, project, kind).await,
-                Commands::Import {
-                    project,
-                    file,
-                    format,
-                } => run_import(&api, project, file, format).await,
-                Commands::Export {
-                    project,
-                    format,
-                    query,
-                } => run_export(&api, project, format, query).await,
-                Commands::Attach { key, file } => run_attach(&api, key, file).await,
-                Commands::Attachments { key } => run_attachments(&api, key).await,
-                Commands::Api(ApiCommand::Schema) => {
-                    let val = api.api_json(Method::GET, &["schema"], &[], None).await?;
-                    print_json(&val)
-                }
-                _ => unreachable!(),
+                    .unwrap_or_else(|_| json!({ "status": "degraded" }));
+                let out = json!({ "healthz": health, "readyz": ready });
+                emit_output(g, &out, |fmt| {
+                    print_kv(
+                        &[
+                            ("Health", health.clone()),
+                            (
+                                "Ready",
+                                ready["status"].as_str().unwrap_or("unknown").to_owned(),
+                            ),
+                        ],
+                        fmt,
+                    );
+                })
             }
+            SystemCommand::Schema => {
+                let api = ApiClient::from_global(g).await?;
+                let val = api
+                    .api_json(reqwest::Method::GET, &["schema"], &[], None)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                Ok(())
+            }
+            SystemCommand::Completions { .. } => unreachable!(),
+        },
+        Commands::Login(args) => run_standard_login(APP, g, &args, SSH_NAMESPACE, false).await,
+        Commands::Logout(args) => run_standard_logout(APP, g, &args).await,
+        Commands::Whoami => {
+            let api = ApiClient::from_global(g).await?;
+            login::run_whoami(&api, g).await
+        }
+        Commands::GenCompletions { .. } => unreachable!(),
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    oath::tls::install_pq_crypto_provider();
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let code = exit_code_for_error(&err);
+            eprintln!("error: {err:#}");
+            ExitCode::from(code as u8)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid_and_within_slot_budget() {
+        let cmd = Cli::command();
+        cmd.clone().debug_assert();
+        let visible: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+            .map(|s| s.get_name())
+            .collect();
+        assert_eq!(
+            visible.len(),
+            9,
+            "desk visible top-level slots must be <= 9: {visible:?}"
+        );
+        for required in [
+            "serve",
+            "admin",
+            "auth",
+            "project",
+            "ticket",
+            "plan",
+            "workspace",
+            "integration",
+            "system",
+        ] {
+            assert!(
+                visible.contains(&required),
+                "missing top-level slot {required:?} in {visible:?}"
+            );
+        }
+        for hidden in ["login", "logout", "whoami", "gen-completions"] {
+            let sub = cmd
+                .get_subcommands()
+                .find(|s| s.get_name() == hidden)
+                .unwrap_or_else(|| panic!("missing hidden shortcut {hidden:?}"));
+            assert!(sub.is_hide_set(), "shortcut {hidden:?} must be hidden");
         }
     }
 }
