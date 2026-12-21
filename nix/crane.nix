@@ -30,9 +30,9 @@ in {
     doCheck = false;
     postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
       installShellCompletion --cmd desk \
-        --bash <($out/bin/desk gen-completions bash) \
-        --zsh <($out/bin/desk gen-completions zsh) \
-        --fish <($out/bin/desk gen-completions fish)
+        --bash <($out/bin/desk system completions bash) \
+        --zsh <($out/bin/desk system completions zsh) \
+        --fish <($out/bin/desk system completions fish)
     '';
     meta.mainProgram = "desk";
   });

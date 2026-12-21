@@ -1390,7 +1390,7 @@ async fn auth_cli_login_exchange_preserves_admin_and_desk_access() {
     assert_eq!(who_web["admin"], true);
     assert_eq!(who_web["desk"]["create_project"], true);
 
-    // cli_login also accepts legacy `redirect_uri` alias
+    // cli_login rejects requests missing `callback` (e.g. legacy `redirect_uri`)
     let state_redir = "state-redirect-0123456789abcdef";
     let mut req2 = Request::builder()
         .method(Method::GET)
@@ -1403,24 +1403,7 @@ async fn auth_cli_login_exchange_preserves_admin_and_desk_access() {
     req2.extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
     let resp2 = h.app.clone().oneshot(req2).await.unwrap();
-    assert_eq!(resp2.status(), StatusCode::TEMPORARY_REDIRECT);
-    let loc2 = resp2.headers().get("location").unwrap().to_str().unwrap();
-    let parsed_loc2 = url::Url::parse(loc2).unwrap();
-    let code_redir = parsed_loc2
-        .query_pairs()
-        .find(|(k, _)| k == "code")
-        .map(|(_, v)| v.into_owned())
-        .unwrap();
-    let (st, ex2) = h
-        .req_with_headers(
-            Method::POST,
-            "/api/v1/auth/cli-exchange",
-            &[],
-            Some(json!({ "code": code_redir, "state": state_redir })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(ex2["token"].is_string());
+    assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

@@ -158,10 +158,7 @@ pub async fn whoami(
 
 #[derive(Deserialize)]
 pub struct CliLoginQuery {
-    #[serde(default)]
-    pub callback: Option<String>,
-    #[serde(default)]
-    pub redirect_uri: Option<String>,
+    pub callback: String,
     pub state: String,
 }
 
@@ -181,13 +178,7 @@ pub async fn cli_login(
         ));
     }
     let principal = state.authenticate(&headers, Some(peer)).await?;
-    let raw_cb = q
-        .callback
-        .as_deref()
-        .or(q.redirect_uri.as_deref())
-        .ok_or_else(|| {
-            ApiError::BadRequest("missing callback or redirect_uri query parameter".into())
-        })?;
+    let raw_cb = q.callback.as_str();
     if raw_cb.len() > 2048 {
         return Err(ApiError::BadRequest(
             "callback URL exceeds maximum length".into(),

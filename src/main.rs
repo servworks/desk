@@ -103,8 +103,6 @@ enum Commands {
     Logout(AuthLogoutArgs),
     #[command(hide = true)]
     Whoami,
-    #[command(name = "gen-completions", hide = true)]
-    GenCompletions { shell: Shell },
 }
 
 #[derive(Debug, Subcommand)]
@@ -118,8 +116,7 @@ enum SystemCommand {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    if let Commands::GenCompletions { shell }
-    | Commands::System {
+    if let Commands::System {
         command: SystemCommand::Completions { shell },
     } = cli.command
     {
@@ -203,7 +200,6 @@ async fn run(cli: Cli) -> Result<()> {
             let api = ApiClient::from_global(g).await?;
             login::run_whoami(&api, g).await
         }
-        Commands::GenCompletions { .. } => unreachable!(),
     }
 }
 
@@ -256,7 +252,7 @@ mod tests {
                 "missing top-level slot {required:?} in {visible:?}"
             );
         }
-        for hidden in ["login", "logout", "whoami", "gen-completions"] {
+        for hidden in ["login", "logout", "whoami"] {
             let sub = cmd
                 .get_subcommands()
                 .find(|s| s.get_name() == hidden)
