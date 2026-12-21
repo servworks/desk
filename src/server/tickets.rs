@@ -35,6 +35,7 @@ use crate::{
     },
     error::{ApiError, ApiResult},
     server::{
+        deserialize_double_option,
         projects::{require_bound_repo, resolve_project},
         state::{AppState, now_iso},
     },
@@ -1130,16 +1131,27 @@ pub struct UpdateTicketBody {
     pub kind: Option<String>,
     pub priority: Option<String>,
     pub state: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub assignee: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub parent: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub cycle_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub milestone_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub estimate_points: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub start_date: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub due_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub sla_breach_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub resolution: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub original_estimate_minutes: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub remaining_estimate_minutes: Option<Option<i64>>,
     pub security_level: Option<String>,
     pub security_acl: Option<Vec<String>>,
@@ -1753,8 +1765,11 @@ pub struct BulkUpdateBody {
     pub tickets: Vec<String>,
     pub state: Option<String>,
     pub priority: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub assignee: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub cycle_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub milestone_id: Option<Option<String>>,
     #[serde(default)]
     pub add_labels: Vec<String>,

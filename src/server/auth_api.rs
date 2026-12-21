@@ -25,9 +25,21 @@ use crate::{
     auth::{AuthPrincipal, SSH_NAMESPACE},
     db::models::{SshKeyRecord, TokenRecord},
     error::{ApiError, ApiResult},
-    server::state::{AppState, WebLoginScope},
+    server::state::{AppState, WebLoginScope, revoke_token_cascade},
     storage::run_sqlite_backup,
 };
+
+fn intersect_project_perm(
+    a: DeskProjectPermissions,
+    b: DeskProjectPermissions,
+) -> DeskProjectPermissions {
+    DeskProjectPermissions {
+        read: a.read && b.read,
+        triage: a.triage && b.triage,
+        write: a.write && b.write,
+        admin: a.admin && b.admin,
+    }
+}
 
 fn validate_subset_audiences(
     principal: &AuthPrincipal,
@@ -131,6 +143,15 @@ pub async fn cli_login(
     headers: HeaderMap,
     Query(q): Query<CliLoginQuery>,
 ) -> ApiResult<impl IntoResponse> {
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return Err(ApiError::Forbidden(
+            "cross-site cli-login requests are forbidden".into(),
+        ));
+    }
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let raw_cb = q
         .callback
@@ -139,8 +160,26 @@ pub async fn cli_login(
         .ok_or_else(|| {
             ApiError::BadRequest("missing callback or redirect_uri query parameter".into())
         })?;
+    if raw_cb.len() > 2048 {
+        return Err(ApiError::BadRequest(
+            "callback URL exceeds maximum length".into(),
+        ));
+    }
     let mut redirect =
         validate_loopback_callback(raw_cb).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    if !matches!(redirect.port(), Some(p) if p > 0) {
+        return Err(ApiError::BadRequest("callback port must be > 0".into()));
+    }
+    if redirect.query().is_some() {
+        return Err(ApiError::BadRequest(
+            "callback URL must not contain query parameters".into(),
+        ));
+    }
+    if redirect.fragment().is_some() {
+        return Err(ApiError::BadRequest(
+            "callback URL must not contain a fragment".into(),
+        ));
+    }
     validate_login_state(&q.state).map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let scope = WebLoginScope {
@@ -148,6 +187,8 @@ pub async fn cli_login(
         desk: principal.desk,
         claims: principal.claims,
         audiences: principal.audiences,
+        max_exp: principal.exp,
+        parent_jti: principal.jti,
     };
     let code = state
         .flows
@@ -174,12 +215,36 @@ pub async fn cli_exchange(
         .flows
         .consume_web_code(&body.code, &body.state)
         .map_err(|e| ApiError::Unauthorized(e.to_string()))?;
+    if let Some(ref pjti) = pending.scope.parent_jti
+        && state.is_revoked_chain(pjti).await?
+    {
+        return Err(ApiError::Unauthorized(
+            "parent session for login code has been revoked".into(),
+        ));
+    }
+    let ttl_cap = if let Some(max_exp) = pending.scope.max_exp {
+        let now = unix_now();
+        if max_exp <= now {
+            return Err(ApiError::Unauthorized("parent session expired".into()));
+        }
+        Some(state.default_token_ttl_secs.min(max_exp - now))
+    } else {
+        None
+    };
     let mut servworks = pending.scope.claims;
     servworks.admin = pending.scope.admin;
     servworks.desk = Some(pending.scope.desk);
     let auds = (!pending.scope.audiences.is_empty()).then_some(pending.scope.audiences);
     let (token, claims, _) = state
-        .mint_token_full(&pending.sub, "cli-web", servworks, auds, None, None)
+        .mint_token_full(
+            &pending.sub,
+            "cli-web",
+            servworks,
+            auds,
+            ttl_cap,
+            None,
+            pending.scope.parent_jti.as_deref(),
+        )
         .await?;
     Ok(Json(json!({
         "token": token,
@@ -371,17 +436,12 @@ pub async fn ssh_verify(
         return Err(ApiError::Unauthorized("SSH key subject mismatch".into()));
     }
 
-    if let Some(ref pjti) = key_rec.parent_jti {
-        let row: Option<(Option<i64>,)> =
-            sqlx::query_as("SELECT revoked_at FROM tokens WHERE jti = ?")
-                .bind(pjti)
-                .fetch_optional(&state.pool)
-                .await?;
-        if matches!(row, Some((Some(_),))) {
-            return Err(ApiError::Unauthorized(
-                "parent session for SSH key has been revoked".into(),
-            ));
-        }
+    if let Some(ref pjti) = key_rec.parent_jti
+        && state.is_revoked_chain(pjti).await?
+    {
+        return Err(ApiError::Unauthorized(
+            "parent session for SSH key has been revoked".into(),
+        ));
     }
 
     let ttl_cap = if let Some(exp) = key_rec.expires_at {
@@ -432,6 +492,7 @@ pub async fn ssh_verify(
             Some(audiences),
             ttl_cap,
             None,
+            key_rec.parent_jti.as_deref(),
         )
         .await?;
     Ok(Json(json!({
@@ -540,28 +601,40 @@ pub async fn create_token(
     } else if body.admin.is_some() || body.create_project.is_some() || body.projects.is_some() {
         let want_admin = body.admin.unwrap_or(false);
         let mut projects = BTreeMap::new();
+        let base_perm = if want_admin {
+            DeskProjectPermissions::full()
+        } else {
+            DeskProjectPermissions::member()
+        };
         match body.projects {
             Some(list) if !list.is_empty() => {
                 for p in list {
-                    projects.insert(
-                        p,
-                        if want_admin {
-                            DeskProjectPermissions::full()
-                        } else {
-                            DeskProjectPermissions::member()
-                        },
-                    );
+                    let perm = if principal.admin || want_admin {
+                        base_perm.clone()
+                    } else {
+                        let caller = principal.perm_for_project(&p);
+                        if caller.is_empty() {
+                            return Err(ApiError::Forbidden(format!(
+                                "requested permissions for project {p} exceed caller permissions"
+                            )));
+                        }
+                        intersect_project_perm(base_perm.clone(), caller)
+                    };
+                    projects.insert(p, perm);
                 }
             }
             _ => {
-                projects.insert(
-                    "*".into(),
-                    if want_admin {
-                        DeskProjectPermissions::full()
+                let perm = if principal.admin || want_admin {
+                    base_perm
+                } else {
+                    let caller = principal.perm_for_project("*");
+                    if caller.is_empty() {
+                        base_perm
                     } else {
-                        DeskProjectPermissions::member()
-                    },
-                );
+                        intersect_project_perm(base_perm, caller)
+                    }
+                };
+                projects.insert("*".into(), perm);
             }
         }
         ServworksClaims {
@@ -581,6 +654,21 @@ pub async fn create_token(
 
     let effective_claims = validate_subset_claims(&principal, requested_claims)?;
     let audiences = validate_subset_audiences(&principal, body.audiences)?;
+    let effective_ttl = if !principal.admin {
+        if let Some(p_exp) = principal.exp {
+            let now = unix_now();
+            if p_exp <= now {
+                return Err(ApiError::Unauthorized("caller token expired".into()));
+            }
+            let rem = p_exp - now;
+            let desired = body.ttl_seconds.unwrap_or(state.default_token_ttl_secs);
+            Some(desired.min(rem))
+        } else {
+            body.ttl_seconds
+        }
+    } else {
+        body.ttl_seconds
+    };
     let name = body
         .name
         .as_deref()
@@ -595,8 +683,9 @@ pub async fn create_token(
             &name,
             effective_claims,
             Some(audiences.clone()),
-            body.ttl_seconds,
+            effective_ttl,
             alg,
+            principal.jti.as_deref(),
         )
         .await?;
     Ok((
@@ -644,6 +733,10 @@ pub async fn rotate_token(
     if existing.revoked_at.is_some() {
         return Err(ApiError::Conflict("cannot rotate a revoked token".into()));
     }
+    let now = unix_now();
+    if !principal.admin && existing.expires_at <= now as i64 {
+        return Err(ApiError::Conflict("cannot rotate an expired token".into()));
+    }
 
     let req = body.map(|b| b.0).unwrap_or_default();
     if matches!(req.ttl_seconds, Some(0)) {
@@ -659,6 +752,30 @@ pub async fn rotate_token(
     let stored_claims: ServworksClaims =
         serde_json::from_str(&existing.scopes_json).unwrap_or_default();
     let effective_claims = validate_subset_claims(&principal, stored_claims)?;
+    let stored_audiences: Option<Vec<String>> = existing
+        .audiences_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .filter(|v| !v.is_empty());
+    let effective_audiences = validate_subset_audiences(&principal, stored_audiences)?;
+    let effective_ttl = if !principal.admin {
+        let existing_rem = (existing.expires_at as u64).saturating_sub(now);
+        let cap = if let Some(p_exp) = principal.exp {
+            if p_exp <= now {
+                return Err(ApiError::Unauthorized("caller token expired".into()));
+            }
+            existing_rem.min(p_exp - now)
+        } else {
+            existing_rem
+        };
+        if cap == 0 {
+            return Err(ApiError::Conflict("cannot rotate an expired token".into()));
+        }
+        let desired = req.ttl_seconds.unwrap_or(state.default_token_ttl_secs);
+        Some(desired.min(cap))
+    } else {
+        req.ttl_seconds
+    };
     let name = req
         .name
         .as_deref()
@@ -667,23 +784,45 @@ pub async fn rotate_token(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| existing.name.clone());
 
-    let (jwt, claims, used_alg) = state
-        .mint_token_full(
-            &existing.subject,
-            &name,
-            effective_claims,
-            None,
-            req.ttl_seconds,
-            alg,
-        )
-        .await?;
+    let (jwt, claims, used_alg, auds, issued_at) = state.sign_token_full(
+        &existing.subject,
+        effective_claims,
+        Some(effective_audiences),
+        effective_ttl,
+        alg,
+    )?;
+    let scopes_json = serde_json::to_string(&claims.servworks).unwrap_or_else(|_| "{}".into());
+    let audiences_json = serde_json::to_string(&auds).unwrap_or_else(|_| "[\"desk\"]".into());
+    let parent = existing.parent_jti.as_deref().filter(|s| !s.is_empty());
 
-    let now = unix_now() as i64;
-    sqlx::query("UPDATE tokens SET revoked_at = ? WHERE jti = ?")
-        .bind(now)
-        .bind(&jti)
-        .execute(&state.pool)
-        .await?;
+    let mut tx = state.pool.begin().await?;
+    let affected =
+        sqlx::query("UPDATE tokens SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL")
+            .bind(issued_at as i64)
+            .bind(&jti)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    if affected != 1 {
+        return Err(ApiError::Conflict(
+            "token already rotated or revoked".into(),
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO tokens (jti, subject, name, alg, scopes_json, parent_jti, audiences_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&claims.jti)
+    .bind(&existing.subject)
+    .bind(&name)
+    .bind(used_alg.as_str())
+    .bind(&scopes_json)
+    .bind(parent)
+    .bind(&audiences_json)
+    .bind(issued_at as i64)
+    .bind(claims.exp as i64)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
 
     Ok(Json(json!({
         "token": jwt,
@@ -692,6 +831,7 @@ pub async fn rotate_token(
         "sub": claims.sub,
         "name": name,
         "alg": used_alg.as_str(),
+        "audiences": auds,
         "expires_at": claims.exp,
     })))
 }
@@ -707,6 +847,7 @@ pub async fn revoke_token(
         .bind(&jti)
         .fetch_optional(&state.pool)
         .await?;
+    let is_self_jti = principal.jti.as_deref() == Some(jti.as_str());
     if !principal.admin {
         match existing {
             Some(ref rec) if rec.subject == principal.sub => {}
@@ -715,28 +856,32 @@ pub async fn revoke_token(
                     "insufficient permissions to revoke token".into(),
                 ));
             }
+            None if is_self_jti => {}
             None => return Err(ApiError::NotFound("token not found".into())),
         }
     }
 
     let now = unix_now() as i64;
-    let affected = sqlx::query("UPDATE tokens SET revoked_at = ? WHERE jti = ?")
-        .bind(now)
-        .bind(&jti)
-        .execute(&state.pool)
-        .await?
-        .rows_affected();
-    if affected == 0 {
-        sqlx::query(
-            "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at, revoked_at) VALUES (?, 'revoked', 'api-revoke', 'EXTERNAL', '{}', ?, ?, ?)",
-        )
-        .bind(&jti)
-        .bind(now)
-        .bind(now + 30 * 86_400)
-        .bind(now)
-        .execute(&state.pool)
-        .await?;
-    }
+    let tombstone_sub = if is_self_jti {
+        principal.sub.as_str()
+    } else {
+        "revoked"
+    };
+    let tombstone_exp = if is_self_jti {
+        principal.exp.map(|e| e as i64).unwrap_or(now + 30 * 86_400)
+    } else {
+        now + 30 * 86_400
+    };
+    revoke_token_cascade(
+        &state.pool,
+        &jti,
+        tombstone_sub,
+        "api-revoke",
+        "EXTERNAL",
+        tombstone_exp,
+        now,
+    )
+    .await?;
 
     Ok(Json(json!({ "revoked": jti })))
 }
@@ -778,19 +923,15 @@ pub async fn receive_revocation_webhook(
     let expires_at = payload.expires_at.unwrap_or(now + 30 * 86_400);
     let subject = payload.subject.unwrap_or_else(|| "external".into());
 
-    sqlx::query(
-        concat!(
-            "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at, revoked_at) ",
-            "VALUES (?, ?, 'revoked-webhook', 'EXTERNAL', '{}', ?, ?, ?) ",
-            "ON CONFLICT(jti) DO UPDATE SET revoked_at = excluded.revoked_at"
-        ),
+    revoke_token_cascade(
+        &state.pool,
+        &payload.jti,
+        &subject,
+        "revoked-webhook",
+        "EXTERNAL",
+        expires_at,
+        now,
     )
-    .bind(&payload.jti)
-    .bind(&subject)
-    .bind(now)
-    .bind(expires_at)
-    .bind(now)
-    .execute(&state.pool)
     .await?;
 
     Ok(Json(json!({ "revoked": payload.jti })))

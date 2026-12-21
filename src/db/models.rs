@@ -547,6 +547,8 @@ pub struct TokenRecord {
     pub name: String,
     pub alg: String,
     pub scopes_json: String,
+    pub parent_jti: Option<String>,
+    pub audiences_json: Option<String>,
     pub created_at: i64,
     pub expires_at: i64,
     pub revoked_at: Option<i64>,

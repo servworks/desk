@@ -1653,7 +1653,32 @@ async fn tokens_crud_rbac_and_ssh_verify_parent_jti_revocation_cascade() {
         .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    // 7. DELETE /api/v1/tokens/{new_bob_jti} revokes replacement token
+    // 7. POST /api/v1/admin/backup requires admin and returns 503 when backup.s3 is unconfigured;
+    //    ssh_tok is transitively revoked because its parent_jti (bob_jti) was revoked on rotation.
+    let (st, _) = h
+        .req_with_headers(
+            Method::GET,
+            "/api/v1/auth/whoami",
+            &[("authorization", &format!("Bearer {ssh_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/admin/backup",
+            &[("authorization", &format!("Bearer {new_bob_tok}"))],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = h
+        .req(Method::POST, "/api/v1/admin/backup", Some(json!({})))
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 8. DELETE /api/v1/tokens/{new_bob_jti} revokes replacement token
     let (st, _) = h
         .req_with_headers(
             Method::DELETE,
@@ -1672,21 +1697,6 @@ async fn tokens_crud_rbac_and_ssh_verify_parent_jti_revocation_cascade() {
         )
         .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
-
-    // 8. POST /api/v1/admin/backup requires admin and returns 503 when backup.s3 is unconfigured
-    let (st, _) = h
-        .req_with_headers(
-            Method::POST,
-            "/api/v1/admin/backup",
-            &[("authorization", &format!("Bearer {ssh_tok}"))],
-            Some(json!({})),
-        )
-        .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    let (st, _) = h
-        .req(Method::POST, "/api/v1/admin/backup", Some(json!({})))
-        .await;
-    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
 
     // 9. GET /api/v1/schema lists new endpoints
     let (st, schema) = h.req(Method::GET, "/api/v1/schema", None).await;
@@ -1768,4 +1778,700 @@ fn cli_zero_secrets_in_xdg_config_home_and_valid_json_output() {
         .expect("desk --json admin token keygen must output valid JSON");
     assert_eq!(kg_json["alg"], "hs512");
     assert!(kg_json["key"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // 4. `desk --json admin token keygen --alg mldsa65 --out <file>` writes secret + <file>.pub
+    let key_out_path = tmp.path().join("mldsa65.key");
+    let pq_out = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "admin",
+            "token",
+            "keygen",
+            "--alg",
+            "mldsa65",
+            "--out",
+            key_out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pq_out.status.success(),
+        "mldsa65 keygen failed: {}",
+        String::from_utf8_lossy(&pq_out.stderr)
+    );
+    let pq_json: Value = serde_json::from_slice(&pq_out.stdout).unwrap();
+    let pub_path = oath::token::pubkey_path_for(&key_out_path);
+    assert!(key_out_path.exists());
+    assert!(pub_path.exists());
+    assert_eq!(pq_json["pubkey_path"], pub_path.display().to_string());
+    assert!(
+        oath::token::load_mldsa65_secret_file(&key_out_path).is_ok(),
+        "generated secret must parse as ML-DSA-65 seed"
+    );
+    assert!(
+        oath::token::load_mldsa65_pubkey_file(&pub_path).is_ok(),
+        "generated pubkey must parse as ML-DSA-65 public key"
+    );
+}
+
+#[tokio::test]
+async fn token_ttl_caps_atomic_rotate_viewer_scoping_and_external_self_revoke() {
+    let h = TestHarness::new().await;
+
+    // Mint a short-lived (600s) viewer token for bob on FOO
+    let (st, created) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({
+                "sub": "bob",
+                "name": "bob-viewer",
+                "ttl_seconds": 600,
+                "audiences": ["desk", "veco"],
+                "claims": {
+                    "admin": false,
+                    "desk": {
+                        "create_project": false,
+                        "projects": {
+                            "FOO": { "read": true, "triage": false, "write": false, "admin": false }
+                        }
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "create bob viewer: {created}");
+    let bob_tok = created["token"].as_str().unwrap().to_owned();
+    let bob_jti = created["jti"].as_str().unwrap().to_owned();
+    let bob_exp = created["expires_at"].as_u64().unwrap();
+
+    // Non-admin viewer passing `projects: ["FOO"]` mints a viewer token and clamps TTL to caller exp
+    let (st, child) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/tokens",
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            Some(json!({
+                "name": "bob-sub",
+                "projects": ["FOO"],
+                "ttl_seconds": 999_999
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "viewer sub-mint failed: {child}");
+    let child_exp = child["expires_at"].as_u64().unwrap();
+    assert!(
+        child_exp <= bob_exp,
+        "child exp {child_exp} must not exceed caller exp {bob_exp}"
+    );
+    let child_tok = child["token"].as_str().unwrap().to_owned();
+    let (st, child_who) = h
+        .req_with_headers(
+            Method::GET,
+            "/api/v1/auth/whoami",
+            &[("authorization", &format!("Bearer {child_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(child_who["desk"]["projects"]["FOO"]["read"], true);
+    assert_eq!(child_who["desk"]["projects"]["FOO"]["write"], false);
+
+    // Non-admin viewer requesting a project they have no access to is rejected
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/tokens",
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            Some(json!({ "projects": ["BAR"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Expired token cannot be rotated by non-admin (409 Conflict)
+    let expired_jti = uuid::Uuid::now_v7().to_string();
+    let past = oath::token::unix_now() as i64 - 60;
+    sqlx::query(
+        "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at) VALUES (?, 'bob', 'expired', 'HS512', '{\"admin\":false}', ?, ?)",
+    )
+    .bind(&expired_jti)
+    .bind(past - 600)
+    .bind(past)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            &format!("/api/v1/tokens/{expired_jti}/rotate"),
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            Some(json!({ "ttl_seconds": 3600 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Atomic concurrent rotation: exactly one wins (200), the other loses (409), TTL capped & audiences preserved
+    let rotate_uri = format!("/api/v1/tokens/{bob_jti}/rotate");
+    let bob_auth = format!("Bearer {bob_tok}");
+    let bob_hdrs = [("authorization", bob_auth.as_str())];
+    let ((st1, v1), (st2, v2)) = tokio::join!(
+        h.req_with_headers(
+            Method::POST,
+            &rotate_uri,
+            &bob_hdrs,
+            Some(json!({ "ttl_seconds": 999_999 })),
+        ),
+        h.req_with_headers(
+            Method::POST,
+            &rotate_uri,
+            &bob_hdrs,
+            Some(json!({ "ttl_seconds": 999_999 })),
+        ),
+    );
+    let mut statuses = [st1, st2];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let winner = if st1 == StatusCode::OK { &v1 } else { &v2 };
+    assert!(winner["expires_at"].as_u64().unwrap() <= bob_exp);
+    assert_eq!(winner["audiences"], json!(["desk", "veco"]));
+
+    // Non-admin can self-revoke an active external/Gate bearer token not yet in Desk's tokens table
+    let (st, ext_created) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({ "sub": "carol", "name": "ext-sim", "ttl_seconds": 600 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ext_tok = ext_created["token"].as_str().unwrap().to_owned();
+    let ext_jti = ext_created["jti"].as_str().unwrap().to_owned();
+    // Delete row to simulate an externally issued Gate JWT not stored locally
+    sqlx::query("DELETE FROM tokens WHERE jti = ?")
+        .bind(&ext_jti)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (st, _) = h
+        .req_with_headers(
+            Method::DELETE,
+            &format!("/api/v1/tokens/{ext_jti}"),
+            &[("authorization", &format!("Bearer {ext_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    // Subsequent auth with that external token is rejected via tombstone row
+    let (st, _) = h
+        .req_with_headers(
+            Method::GET,
+            "/api/v1/auth/whoami",
+            &[("authorization", &format!("Bearer {ext_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn transitive_parent_jti_cascade_cycle_safety_and_cli_login_hardening() {
+    let h = TestHarness::new().await;
+
+    // 1. CSRF Sec-Fetch-Site: cross-site rejected on cli-login (403)
+    let state_val = "0123456789abcdef_state";
+    let (st, _) = h
+        .req_with_headers(
+            Method::GET,
+            &format!(
+                "/api/v1/auth/cli-login?callback=http%3A%2F%2F127.0.0.1%3A43210%2Fcb&state={state_val}"
+            ),
+            &[
+                ("authorization", &format!("Bearer {}", h.admin_token)),
+                ("sec-fetch-site", "cross-site"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Callback URL validation rejects port 0, query string, fragment, and >2048 chars
+    for bad_cb in [
+        "http%3A%2F%2F127.0.0.1%3A0%2Fcb",
+        "http%3A%2F%2F127.0.0.1%3A43210%2Fcb%3Ffoo%3Dbar",
+        "http%3A%2F%2F127.0.0.1%3A43210%2Fcb%23frag",
+    ] {
+        let (st, _) = h
+            .req_with_headers(
+                Method::GET,
+                &format!("/api/v1/auth/cli-login?callback={bad_cb}&state={state_val}"),
+                &[("authorization", &format!("Bearer {}", h.admin_token))],
+                None,
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "bad callback {bad_cb} must fail"
+        );
+    }
+    let long_cb = format!("http://127.0.0.1:43210/{}", "a".repeat(2050));
+    let (st, _) = h
+        .req_with_headers(
+            Method::GET,
+            &format!("/api/v1/auth/cli-login?callback={long_cb}&state={state_val}"),
+            &[("authorization", &format!("Bearer {}", h.admin_token))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Root -> Child -> Grandchild token chain + pending cli-login code
+    let (st, root) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({ "sub": "dave", "name": "root", "ttl_seconds": 900 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let root_tok = root["token"].as_str().unwrap().to_owned();
+    let root_jti = root["jti"].as_str().unwrap().to_owned();
+    let root_exp = root["expires_at"].as_u64().unwrap();
+
+    let (st, child) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/tokens",
+            &[("authorization", &format!("Bearer {root_tok}"))],
+            Some(json!({ "name": "child", "ttl_seconds": 800 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let child_tok = child["token"].as_str().unwrap().to_owned();
+
+    let (st, grand) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/tokens",
+            &[("authorization", &format!("Bearer {child_tok}"))],
+            Some(json!({ "name": "grandchild", "ttl_seconds": 700 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let grand_tok = grand["token"].as_str().unwrap().to_owned();
+
+    // Start cli-login flow using child_tok: first one exchanged before revocation checks TTL clamp
+    let mut req_ok = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/v1/auth/cli-login?callback=http%3A%2F%2F127.0.0.1%3A43210%2Fcb&state={state_val}"
+        ))
+        .header("authorization", format!("Bearer {child_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    req_ok
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let resp_ok = h.app.clone().oneshot(req_ok).await.unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::TEMPORARY_REDIRECT);
+    let loc_ok =
+        url::Url::parse(resp_ok.headers().get("location").unwrap().to_str().unwrap()).unwrap();
+    let code_ok = loc_ok
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+    let (st, ex_ok) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/auth/cli-exchange",
+            &[],
+            Some(json!({ "code": code_ok, "state": state_val })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ex_ok["exp"].as_u64().unwrap() <= root_exp);
+    let web_tok = ex_ok["token"].as_str().unwrap().to_owned();
+
+    // Start a second cli-login code that will be exchanged AFTER root is revoked
+    let mut req_late = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/v1/auth/cli-login?callback=http%3A%2F%2F127.0.0.1%3A43210%2Fcb&state={state_val}"
+        ))
+        .header("authorization", format!("Bearer {child_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    req_late
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let resp_late = h.app.clone().oneshot(req_late).await.unwrap();
+    assert_eq!(resp_late.status(), StatusCode::TEMPORARY_REDIRECT);
+    let loc_late = url::Url::parse(
+        resp_late
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let code_late = loc_late
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+
+    // Revoke root via DELETE /api/v1/tokens/{root_jti} -> cascades to child, grandchild, web_tok, and blocks code_late
+    let (st, _) = h
+        .req(Method::DELETE, &format!("/api/v1/tokens/{root_jti}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for tok in [&child_tok, &grand_tok, &web_tok] {
+        let (st, _) = h
+            .req_with_headers(
+                Method::GET,
+                "/api/v1/auth/whoami",
+                &[("authorization", &format!("Bearer {tok}"))],
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/auth/cli-exchange",
+            &[],
+            Some(json!({ "code": code_late, "state": state_val })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 3. Cycle-safe & depth-capped fail-closed is_revoked_chain_pool
+    let now = oath::token::unix_now() as i64;
+    sqlx::query(
+        "INSERT INTO tokens (jti, subject, name, alg, scopes_json, parent_jti, created_at, expires_at) VALUES ('cyc-a', 'x', 'a', 'HS512', '{}', 'cyc-b', ?, ?), ('cyc-b', 'x', 'b', 'HS512', '{}', 'cyc-a', ?, ?)",
+    )
+    .bind(now)
+    .bind(now + 600)
+    .bind(now)
+    .bind(now + 600)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert!(
+        desk::server::state::is_revoked_chain_pool(&h.pool, "cyc-a")
+            .await
+            .unwrap(),
+        "cyclic parent_jti must fail closed"
+    );
+
+    // Chain deeper than 16 hops must fail closed
+    for i in 0..18 {
+        let jti = format!("deep-{i}");
+        let parent = (i > 0).then(|| format!("deep-{}", i - 1));
+        sqlx::query(
+            "INSERT INTO tokens (jti, subject, name, alg, scopes_json, parent_jti, created_at, expires_at) VALUES (?, 'x', 'd', 'HS512', '{}', ?, ?, ?)",
+        )
+        .bind(&jti)
+        .bind(&parent)
+        .bind(now)
+        .bind(now + 600)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    }
+    assert!(
+        desk::server::state::is_revoked_chain_pool(&h.pool, "deep-17")
+            .await
+            .unwrap(),
+        "parent_jti chain exceeding depth 16 must fail closed"
+    );
+
+    // Revocation webhook cascades to descendant tokens
+    let (st, w_root) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({ "sub": "erin", "name": "wh-root", "ttl_seconds": 600 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let w_root_tok = w_root["token"].as_str().unwrap().to_owned();
+    let w_root_jti = w_root["jti"].as_str().unwrap().to_owned();
+    let (st, w_child) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/tokens",
+            &[("authorization", &format!("Bearer {w_root_tok}"))],
+            Some(json!({ "name": "wh-child", "ttl_seconds": 500 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let w_child_tok = w_child["token"].as_str().unwrap().to_owned();
+
+    let wh_body = serde_json::to_vec(&json!({ "jti": w_root_jti, "subject": "erin" })).unwrap();
+    let wh_sig = sign_hmac(&h.rev_secret, &wh_body);
+    let mut wh_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/internal/revocations")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(oath::token::REVOCATION_SIGNATURE_HEADER, wh_sig)
+        .body(Body::from(wh_body))
+        .unwrap();
+    wh_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let wh_resp = h.app.clone().oneshot(wh_req).await.unwrap();
+    assert_eq!(wh_resp.status(), StatusCode::OK);
+
+    let (st, _) = h
+        .req_with_headers(
+            Method::GET,
+            "/api/v1/auth/whoami",
+            &[("authorization", &format!("Bearer {w_child_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn dashboard_widget_idor_global_labels_double_option_and_project_repo_edit() {
+    let h = TestHarness::new().await;
+
+    // Create a project and a non-admin member token for bob
+    let (st, proj) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "key": "OPS",
+                "name": "Ops",
+                "repo_binding": "servworks/old-repo"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(proj["repo_binding"], "servworks/old-repo");
+    assert_eq!(
+        proj["repo_url"],
+        "https://veco.bresilla.com/servworks/old-repo.git"
+    );
+
+    let (st, bob) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({ "sub": "bob", "name": "bob-member", "projects": ["OPS"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let bob_tok = bob["token"].as_str().unwrap().to_owned();
+
+    // 1. Dashboard widget IDOR: alice owns dashboard, bob gets 403, missing gets 404, owner gets 201
+    let (st, dash) = h
+        .req(
+            Method::POST,
+            "/api/v1/dashboards",
+            Some(json!({ "name": "Alice Dash", "shared": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let dash_id = dash["id"].as_str().unwrap();
+
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            &format!("/api/v1/dashboards/{dash_id}/widgets"),
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            Some(json!({ "kind": "counter", "title": "Injected" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/dashboards/does-not-exist/widgets",
+            Some(json!({ "kind": "counter", "title": "Ghost" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/dashboards/{dash_id}/widgets"),
+            Some(json!({ "kind": "counter", "title": "Legit" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 2. Global labels require admin for create (global: true) and delete (project_id IS NULL)
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            "/api/v1/projects/OPS/labels",
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            Some(json!({ "name": "global-bad", "global": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, glbl) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/OPS/labels",
+            Some(json!({ "name": "global-ok", "global": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let glbl_id = glbl["id"].as_str().unwrap();
+
+    let (st, _) = h
+        .req_with_headers(
+            Method::DELETE,
+            &format!("/api/v1/projects/OPS/labels/{glbl_id}"),
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = h
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/projects/OPS/labels/{glbl_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. project edit --repo: changing repo_binding re-derives repo_url; changing repo_url re-derives repo_binding
+    let (st, upd1) = h
+        .req(
+            Method::PATCH,
+            "/api/v1/projects/OPS",
+            Some(json!({ "repo_binding": "servworks/new-repo" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(upd1["repo_binding"], "servworks/new-repo");
+    assert_eq!(
+        upd1["repo_url"],
+        "https://veco.bresilla.com/servworks/new-repo.git"
+    );
+
+    let (st, upd2) = h
+        .req(
+            Method::PATCH,
+            "/api/v1/projects/OPS",
+            Some(json!({ "repo_url": "https://github.com/acme/widget.git" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(upd2["git_provider"], "github");
+    assert_eq!(upd2["repo_binding"], "acme/widget");
+    assert_eq!(upd2["repo_url"], "https://github.com/acme/widget.git");
+
+    // 4. Option<Option<T>> explicit null clears fields while omitted fields remain untouched
+    let (st, ticket) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets",
+            Some(json!({
+                "project": "OPS",
+                "title": "Clearable fields",
+                "assignee": "bob",
+                "estimate_points": 5.0,
+                "due_at": "2026-12-31"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tkey = ticket["key_text"].as_str().unwrap();
+
+    // Clear assignee + estimate_points with null, omit due_at -> due_at preserved
+    let (st, patched) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/tickets/{tkey}"),
+            Some(json!({ "assignee": null, "estimate_points": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(patched["assignee"].is_null());
+    assert!(patched["estimate_points"].is_null());
+    assert_eq!(patched["due_at"], "2026-12-31");
+
+    // Re-assign then clear via bulk update
+    let (st, _) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/tickets/{tkey}"),
+            Some(json!({ "assignee": "alice" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets/bulk",
+            Some(json!({ "tickets": [tkey], "assignee": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, detail) = h
+        .req(Method::GET, &format!("/api/v1/tickets/{tkey}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(detail["ticket"]["assignee"].is_null());
+
+    // Milestone Option<Option<T>> clearing
+    let (st, ms) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/OPS/milestones",
+            Some(json!({
+                "name": "v2.0",
+                "target_date": "2027-01-15",
+                "bank_version": "2.0.0"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ms_id = ms["id"].as_str().unwrap();
+    let (st, ms_upd) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/projects/OPS/milestones/{ms_id}"),
+            Some(json!({ "bank_version": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ms_upd["bank_version"].is_null());
+    assert_eq!(ms_upd["target_date"], "2027-01-15");
+
+    // Workflow state wip_limit Option<Option<i64>> clearing
+    let (st, ws) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/OPS/states",
+            Some(json!({ "name": "Review", "category": "started", "wip_limit": 3 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ws_id = ws["id"].as_str().unwrap();
+    let (st, ws_upd) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/projects/OPS/states/{ws_id}"),
+            Some(json!({ "wip_limit": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ws_upd["wip_limit"].is_null());
 }

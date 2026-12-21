@@ -578,7 +578,17 @@ pub async fn add_dashboard_widget(
     Path(dash_id): Path<String>,
     Json(body): Json<CreateWidgetBody>,
 ) -> ApiResult<(StatusCode, Json<DashboardWidget>)> {
-    let _principal = state.authenticate(&headers, Some(peer)).await?;
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let dashboard: Dashboard = sqlx::query_as("SELECT * FROM dashboards WHERE id = ?")
+        .bind(&dash_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("dashboard not found".into()))?;
+    if dashboard.owner != principal.sub && !principal.admin {
+        return Err(ApiError::Forbidden(
+            "insufficient permissions to modify dashboard".into(),
+        ));
+    }
     let pos: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(position), -1) + 1 FROM dashboard_widgets WHERE dashboard_id = ?",
     )

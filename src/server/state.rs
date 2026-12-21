@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
 use anyhow::Result;
 use axum::http::HeaderMap;
@@ -35,6 +35,8 @@ pub struct WebLoginScope {
     pub desk: DeskAccess,
     pub claims: ServworksClaims,
     pub audiences: Vec<String>,
+    pub max_exp: Option<u64>,
+    pub parent_jti: Option<String>,
 }
 
 #[derive(Clone)]
@@ -133,19 +135,17 @@ impl AppState {
                 ));
             };
 
-            let row: Option<(Option<i64>,)> =
-                sqlx::query_as("SELECT revoked_at FROM tokens WHERE jti = ?")
+            if self.require_registered_jti {
+                let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM tokens WHERE jti = ?")
                     .bind(&claims.jti)
                     .fetch_optional(&self.pool)
                     .await?;
-            match row {
-                Some((Some(_),)) => {
-                    return Err(ApiError::Unauthorized("token has been revoked".into()));
-                }
-                None if self.require_registered_jti => {
+                if exists.is_none() {
                     return Err(ApiError::Unauthorized("token jti is not registered".into()));
                 }
-                _ => {}
+            }
+            if self.is_revoked_chain(&claims.jti).await? {
+                return Err(ApiError::Unauthorized("token has been revoked".into()));
             }
             return Ok(principal_from_claims(&claims));
         }
@@ -157,6 +157,12 @@ impl AppState {
         }
 
         Err(ApiError::Unauthorized("authentication required".into()))
+    }
+
+    pub async fn is_revoked_chain(&self, jti: &str) -> ApiResult<bool> {
+        is_revoked_chain_pool(&self.pool, jti)
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn mint_token(
@@ -174,20 +180,19 @@ impl AppState {
             ..Default::default()
         };
         let (jwt, claims, _) = self
-            .mint_token_full(sub, name, servworks, None, ttl_secs, alg)
+            .mint_token_full(sub, name, servworks, None, ttl_secs, alg, None)
             .await?;
         Ok((jwt, claims))
     }
 
-    pub async fn mint_token_full(
+    pub fn sign_token_full(
         &self,
         sub: &str,
-        name: &str,
         mut servworks: ServworksClaims,
         audiences: Option<Vec<String>>,
         ttl_secs: Option<u64>,
         alg: Option<TokenAlg>,
-    ) -> ApiResult<(String, Claims, TokenAlg)> {
+    ) -> ApiResult<(String, Claims, TokenAlg, Vec<String>, u64)> {
         let verifier = self
             .verifier
             .as_ref()
@@ -224,18 +229,38 @@ impl AppState {
         servworks.extra.remove("desk");
 
         let (jwt, claims, effective_alg) = verifier
-            .issue(sub.to_owned(), ttl, auds, servworks, alg)
+            .issue(sub.to_owned(), ttl, auds.clone(), servworks, alg)
             .map_err(|e| ApiError::Unavailable(e.to_string()))?;
 
+        Ok((jwt, claims, effective_alg, auds, now))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mint_token_full(
+        &self,
+        sub: &str,
+        name: &str,
+        servworks: ServworksClaims,
+        audiences: Option<Vec<String>>,
+        ttl_secs: Option<u64>,
+        alg: Option<TokenAlg>,
+        parent_jti: Option<&str>,
+    ) -> ApiResult<(String, Claims, TokenAlg)> {
+        let (jwt, claims, effective_alg, auds, now) =
+            self.sign_token_full(sub, servworks, audiences, ttl_secs, alg)?;
         let scopes_json = serde_json::to_string(&claims.servworks).unwrap_or_else(|_| "{}".into());
+        let audiences_json = serde_json::to_string(&auds).unwrap_or_else(|_| "[\"desk\"]".into());
+        let parent = parent_jti.filter(|s| !s.is_empty());
         sqlx::query(
-            "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tokens (jti, subject, name, alg, scopes_json, parent_jti, audiences_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&claims.jti)
         .bind(sub)
         .bind(name)
         .bind(effective_alg.as_str())
         .bind(&scopes_json)
+        .bind(parent)
+        .bind(&audiences_json)
         .bind(now as i64)
         .bind(claims.exp as i64)
         .execute(&self.pool)
@@ -420,6 +445,74 @@ pub fn verify_hmac_sha256(secret: &[u8], body: &[u8], header_val: &str) -> bool 
     };
     mac.update(body);
     mac.verify_slice(&provided).is_ok()
+}
+
+pub async fn is_revoked_chain_pool(pool: &SqlitePool, jti: &str) -> Result<bool, sqlx::Error> {
+    if jti.is_empty() {
+        return Ok(false);
+    }
+    let mut visited = HashSet::new();
+    let mut current = jti.to_owned();
+    for _ in 0..16 {
+        if !visited.insert(current.clone()) {
+            return Ok(true);
+        }
+        let row: Option<(Option<i64>, Option<String>)> =
+            sqlx::query_as("SELECT revoked_at, parent_jti FROM tokens WHERE jti = ?")
+                .bind(&current)
+                .fetch_optional(pool)
+                .await?;
+        match row {
+            None => return Ok(false),
+            Some((Some(_), _)) => return Ok(true),
+            Some((None, Some(parent))) if !parent.is_empty() => current = parent,
+            Some((None, _)) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+pub async fn revoke_token_cascade(
+    pool: &SqlitePool,
+    jti: &str,
+    subject: &str,
+    name: &str,
+    alg: &str,
+    expires_at: i64,
+    revoked_at: i64,
+) -> Result<(), sqlx::Error> {
+    let now = unix_now() as i64;
+    let mut tx = pool.begin().await?;
+    sqlx::query(concat!(
+        "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at, revoked_at) ",
+        "VALUES (?, ?, ?, ?, '{}', ?, ?, ?) ",
+        "ON CONFLICT(jti) DO UPDATE SET revoked_at = COALESCE(tokens.revoked_at, excluded.revoked_at)"
+    ))
+    .bind(jti)
+    .bind(subject)
+    .bind(name)
+    .bind(alg)
+    .bind(now)
+    .bind(expires_at)
+    .bind(revoked_at)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(concat!(
+        "WITH RECURSIVE tree(jti) AS (",
+        "  SELECT ? ",
+        "  UNION ",
+        "  SELECT t.jti FROM tokens t JOIN tree ON t.parent_jti = tree.jti",
+        ") ",
+        "UPDATE tokens ",
+        "SET revoked_at = COALESCE(revoked_at, ?) ",
+        "WHERE jti IN (SELECT jti FROM tree)"
+    ))
+    .bind(jti)
+    .bind(revoked_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub fn now_iso() -> String {

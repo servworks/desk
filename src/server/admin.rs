@@ -1,12 +1,14 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::Subcommand;
 use oath::{
     claims::{DeskAccess, DeskProjectPermissions},
     cli::{GlobalArgs, Table, emit_output, print_kv},
-    token::{TokenAlg, write_secret_file},
+    token::{
+        TokenAlg, generate_hs512_key_b64, generate_mldsa65_keypair_b64, pubkey_path_for,
+        write_secret_file,
+    },
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -19,7 +21,7 @@ use crate::{
         git_store::{DEFAULT_GIT_REF, normalize_git_repo, validate_git_ref, validate_storage_mode},
         workflow::{DEFAULT_WORKFLOW_STATES, normalize_project_key},
     },
-    server::state::{AppState, now_iso},
+    server::state::{AppState, now_iso, revoke_token_cascade},
     storage::run_sqlite_backup,
 };
 
@@ -101,33 +103,71 @@ pub enum AdminProjectCommand {
 
 pub async fn run_admin(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
     if let AdminCommand::Token(AdminTokenCommand::Keygen { ref alg, ref out }) = cmd {
-        let len = match alg.to_ascii_lowercase().as_str() {
-            "hs512" => 64,
-            "mldsa65" | "ml-dsa-65" => 32,
+        return match alg.to_ascii_lowercase().as_str() {
+            "hs512" => {
+                let encoded = generate_hs512_key_b64();
+                if let Some(path) = out {
+                    write_secret_file(path, &encoded)
+                        .with_context(|| format!("writing key file {}", path.display()))?;
+                    let val = json!({
+                        "alg": alg,
+                        "path": path.display().to_string(),
+                    });
+                    emit_output(global, &val, |fmt| {
+                        print_kv(
+                            &[
+                                ("Algorithm", alg.clone()),
+                                ("Path", path.display().to_string()),
+                            ],
+                            fmt,
+                        );
+                    })
+                } else {
+                    let val = json!({ "alg": alg, "key": encoded });
+                    emit_output(global, &val, |_| println!("{encoded}"))
+                }
+            }
+            "mldsa65" | "ml-dsa-65" | "ml_dsa_65" => {
+                let (seed, pk) = generate_mldsa65_keypair_b64();
+                if let Some(path) = out {
+                    write_secret_file(path, &seed)
+                        .with_context(|| format!("writing key file {}", path.display()))?;
+                    let pub_path = pubkey_path_for(path);
+                    std::fs::write(&pub_path, format!("{pk}\n"))
+                        .with_context(|| format!("writing pubkey {}", pub_path.display()))?;
+                    let val = json!({
+                        "alg": alg,
+                        "path": path.display().to_string(),
+                        "secret_path": path.display().to_string(),
+                        "pubkey_path": pub_path.display().to_string(),
+                        "public_key": pk,
+                    });
+                    emit_output(global, &val, |fmt| {
+                        print_kv(
+                            &[
+                                ("Algorithm", alg.clone()),
+                                ("Secret", path.display().to_string()),
+                                ("Pubkey", pub_path.display().to_string()),
+                            ],
+                            fmt,
+                        );
+                    })
+                } else {
+                    let val = json!({ "alg": alg, "key": seed, "public_key": pk });
+                    emit_output(global, &val, |fmt| {
+                        print_kv(
+                            &[
+                                ("Algorithm", alg.clone()),
+                                ("Key", seed.clone()),
+                                ("Public key", pk.clone()),
+                            ],
+                            fmt,
+                        );
+                    })
+                }
+            }
             other => bail!("unsupported keygen alg {other:?} (expected hs512 or mldsa65)"),
         };
-        let mut raw = vec![0u8; len];
-        rand::fill(&mut raw[..]);
-        let encoded = URL_SAFE_NO_PAD.encode(&raw);
-        if let Some(path) = out {
-            write_secret_file(path, &format!("{encoded}\n"))
-                .with_context(|| format!("writing key file {}", path.display()))?;
-            let val = json!({
-                "alg": alg,
-                "path": path.display().to_string(),
-            });
-            return emit_output(global, &val, |fmt| {
-                print_kv(
-                    &[
-                        ("Algorithm", alg.clone()),
-                        ("Path", path.display().to_string()),
-                    ],
-                    fmt,
-                );
-            });
-        }
-        let val = json!({ "alg": alg, "key": encoded });
-        return emit_output(global, &val, |_| println!("{encoded}"));
     }
 
     if let AdminCommand::Backup { remote: true } = cmd {
@@ -256,23 +296,16 @@ pub async fn run_admin(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
         }
         AdminCommand::Token(AdminTokenCommand::Revoke { jti }) => {
             let now = oath::token::unix_now() as i64;
-            let affected = sqlx::query("UPDATE tokens SET revoked_at = ? WHERE jti = ?")
-                .bind(now)
-                .bind(&jti)
-                .execute(&pool)
-                .await?
-                .rows_affected();
-            if affected == 0 {
-                sqlx::query(
-                    "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at, revoked_at) VALUES (?, 'revoked', 'admin-revoke', 'UNKNOWN', '{}', ?, ?, ?)",
-                )
-                .bind(&jti)
-                .bind(now)
-                .bind(now + 30 * 86_400)
-                .bind(now)
-                .execute(&pool)
-                .await?;
-            }
+            revoke_token_cascade(
+                &pool,
+                &jti,
+                "revoked",
+                "admin-revoke",
+                "UNKNOWN",
+                now + 30 * 86_400,
+                now,
+            )
+            .await?;
             let val = json!({ "revoked": jti });
             emit_output(global, &val, |fmt| {
                 print_kv(&[("Revoked", jti)], fmt);

@@ -32,6 +32,7 @@ use desk::{
 #[command(
     name = "desk",
     version,
+    propagate_version = true,
     about = "Servworks project management, ticketing, cycles, and roadmaps server & CLI"
 )]
 struct Cli {
@@ -189,7 +190,9 @@ async fn run(cli: Cli) -> Result<()> {
                 let val = api
                     .api_json(reqwest::Method::GET, &["schema"], &[], None)
                     .await?;
-                println!("{}", serde_json::to_string_pretty(&val)?);
+                if !g.quiet {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                }
                 Ok(())
             }
             SystemCommand::Completions { .. } => unreachable!(),
@@ -260,5 +263,49 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing hidden shortcut {hidden:?}"));
             assert!(sub.is_hide_set(), "shortcut {hidden:?} must be hidden");
         }
+    }
+
+    #[test]
+    fn subcommand_url_flags_do_not_collide_with_global_url() {
+        let cli1 = Cli::try_parse_from([
+            "desk",
+            "integration",
+            "veco-import",
+            "ENG",
+            "servworks/desk",
+            "issue-1",
+            "--veco-url",
+            "https://veco.example/issues/1",
+        ])
+        .unwrap();
+        assert!(cli1.global.url.is_none());
+
+        let cli2 = Cli::try_parse_from([
+            "desk",
+            "integration",
+            "webhook",
+            "create",
+            "https://hooks.example/desk",
+        ])
+        .unwrap();
+        assert!(cli2.global.url.is_none());
+
+        let cli3 = Cli::try_parse_from([
+            "desk",
+            "ticket",
+            "dev-link",
+            "add",
+            "ENG-1",
+            "--provider",
+            "github",
+            "--kind",
+            "pr",
+            "--external-id",
+            "42",
+            "--link-url",
+            "https://github.com/org/repo/pull/42",
+        ])
+        .unwrap();
+        assert!(cli3.global.url.is_none());
     }
 }

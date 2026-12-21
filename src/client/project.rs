@@ -681,9 +681,33 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: ProjectCommand) -> R
             emit_output(global, &val, |fmt| {
                 print_kv(
                     &[
-                        ("Project", key.clone()),
-                        ("SHA", val["sha"].as_str().unwrap_or("-").to_owned()),
-                        ("Status", val["status"].as_str().unwrap_or("ok").to_owned()),
+                        (
+                            "Project",
+                            val["project_key"].as_str().unwrap_or(&key).to_owned(),
+                        ),
+                        ("SHA", val["commit_sha"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Pushed",
+                            val["pushed"]
+                                .as_bool()
+                                .map(|b| if b { "yes" } else { "no" })
+                                .unwrap_or("-")
+                                .to_owned(),
+                        ),
+                        (
+                            "Exported",
+                            val["exported_tickets"]
+                                .as_u64()
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "0".into()),
+                        ),
+                        (
+                            "Imported",
+                            val["imported_tickets"]
+                                .as_u64()
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "0".into()),
+                        ),
                     ],
                     fmt,
                 );
@@ -696,15 +720,18 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: ProjectCommand) -> R
             emit_output(global, &val, |fmt| {
                 print_kv(
                     &[
-                        ("Project", key.clone()),
+                        (
+                            "Project",
+                            val["project_key"].as_str().unwrap_or(&key).to_owned(),
+                        ),
                         (
                             "Storage",
                             val["storage_mode"].as_str().unwrap_or("-").to_owned(),
                         ),
                         ("Ref", val["git_ref"].as_str().unwrap_or("-").to_owned()),
                         (
-                            "Last SHA",
-                            val["last_git_sync_sha"].as_str().unwrap_or("-").to_owned(),
+                            "Commit SHA",
+                            val["commit_sha"].as_str().unwrap_or("-").to_owned(),
                         ),
                         (
                             "Last Sync",

@@ -301,8 +301,8 @@ pub enum DevLinkCommand {
         repo: String,
         #[arg(long, default_value = "")]
         title: String,
-        #[arg(long, default_value = "")]
-        url: String,
+        #[arg(long = "link-url", value_name = "URL", default_value = "")]
+        link_url: String,
         #[arg(long, default_value = "open")]
         status: String,
     },
@@ -1297,7 +1297,7 @@ async fn run_dev_link(api: &ApiClient, global: &GlobalArgs, cmd: DevLinkCommand)
             external_id,
             repo,
             title,
-            url,
+            link_url,
             status,
         } => {
             let val = api
@@ -1311,7 +1311,7 @@ async fn run_dev_link(api: &ApiClient, global: &GlobalArgs, cmd: DevLinkCommand)
                         "external_id": external_id,
                         "repo": repo,
                         "title": title,
-                        "url": url,
+                        "url": link_url,
                         "status": status,
                     })),
                 )

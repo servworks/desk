@@ -34,9 +34,17 @@ use crate::{
     config::ServerConfig,
     db::{connect_sqlite, health_check},
     error::ApiError,
-    server::state::AppState,
+    server::state::{AppState, revoke_token_cascade},
     storage::{local_storage_healthy, run_sqlite_backup},
 };
+
+pub fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(de).map(Some)
+}
 
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
@@ -482,19 +490,15 @@ pub async fn run_serve(config_path: PathBuf, check_config: bool) -> Result<()> {
             async move {
                 let now = oath::token::unix_now() as i64;
                 for e in entries {
-                    let _ = sqlx::query(
-                        concat!(
-                            "INSERT INTO tokens (jti, subject, name, alg, scopes_json, created_at, expires_at, revoked_at) ",
-                            "VALUES (?, ?, 'revoked-feed', 'EXTERNAL', '{}', ?, ?, ?) ",
-                            "ON CONFLICT(jti) DO UPDATE SET revoked_at = excluded.revoked_at"
-                        ),
+                    let _ = revoke_token_cascade(
+                        &pool,
+                        &e.jti,
+                        &e.subject,
+                        "revoked-feed",
+                        "EXTERNAL",
+                        e.expires_at,
+                        e.revoked_at.unwrap_or(now),
                     )
-                    .bind(&e.jti)
-                    .bind(&e.subject)
-                    .bind(now)
-                    .bind(e.expires_at)
-                    .bind(e.revoked_at.unwrap_or(now))
-                    .execute(&pool)
                     .await;
                 }
                 Ok(())

@@ -167,24 +167,69 @@ impl ApiClient {
     }
 
     fn build_url(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Url> {
-        let mut url = self.inner.base_url.clone();
-        {
-            let mut path = url
-                .path_segments_mut()
-                .map_err(|_| anyhow::anyhow!("invalid base URL"))?;
-            path.pop_if_empty();
-            path.push("api");
-            path.push("v1");
-            for seg in segments {
-                path.push(seg);
-            }
+        build_api_url(&self.inner.base_url, segments, query)
+    }
+}
+
+fn validate_path_segment(seg: &str) -> Result<()> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.chars().any(char::is_control)
+    {
+        anyhow::bail!("invalid URL path segment {seg:?}");
+    }
+    Ok(())
+}
+
+fn build_api_url(base_url: &Url, segments: &[&str], query: &[(&str, &str)]) -> Result<Url> {
+    for seg in segments {
+        validate_path_segment(seg)?;
+    }
+    let mut url = base_url.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("invalid base URL"))?;
+        path.pop_if_empty();
+        path.push("api");
+        path.push("v1");
+        for seg in segments {
+            path.push(seg);
         }
-        if !query.is_empty() {
-            let mut pairs = url.query_pairs_mut();
-            for (k, v) in query {
-                pairs.append_pair(k, v);
-            }
+    }
+    if !query.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (k, v) in query {
+            pairs.append_pair(k, v);
         }
-        Ok(url)
+    }
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_api_url_clears_query_fragment_and_validates_segments() {
+        let base = Url::parse("https://desk.example/base/?stale=1#frag").unwrap();
+        let built = build_api_url(&base, &["projects", "HIVE"], &[("q", "status:open")]).unwrap();
+        assert_eq!(
+            built.as_str(),
+            "https://desk.example/base/api/v1/projects/HIVE?q=status%3Aopen"
+        );
+        assert!(built.fragment().is_none());
+
+        for bad in ["", ".", "..", "a/b", "a\\b", "bad\nid", "bad\0id"] {
+            assert!(
+                build_api_url(&base, &["tickets", bad], &[]).is_err(),
+                "expected segment {bad:?} to be rejected"
+            );
+        }
     }
 }

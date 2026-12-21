@@ -29,8 +29,8 @@ pub enum IntegrationCommand {
         title: Option<String>,
         #[arg(long)]
         body: Option<String>,
-        #[arg(long)]
-        url: Option<String>,
+        #[arg(long = "veco-url", value_name = "URL")]
+        veco_url: Option<String>,
     },
     /// Query Bank release versions for milestone linking
     #[command(name = "bank-versions")]
@@ -78,7 +78,8 @@ pub enum WebhookCommand {
     Ls,
     #[command(aliases = ["add", "new"])]
     Create {
-        url: String,
+        #[arg(value_name = "URL")]
+        target_url: String,
         #[arg(short = 'p', long)]
         project: Option<String>,
         #[arg(long, default_value = "")]
@@ -250,14 +251,14 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: IntegrationCommand) 
                 })
             }
             WebhookCommand::Create {
-                url,
+                target_url,
                 project,
                 secret,
                 events,
             } => {
                 let mut body = json!({
                     "project_key": project,
-                    "url": url,
+                    "url": target_url,
                     "secret": secret,
                 });
                 if !events.is_empty() {
@@ -291,7 +292,7 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: IntegrationCommand) 
             issue_id,
             title,
             body,
-            url,
+            veco_url,
         } => {
             let val = api
                 .api_json(
@@ -304,7 +305,7 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: IntegrationCommand) 
                         "issue_id": issue_id,
                         "title": title,
                         "description_md": body,
-                        "url": url,
+                        "url": veco_url,
                     })),
                 )
                 .await?;

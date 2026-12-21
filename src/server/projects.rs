@@ -26,7 +26,10 @@ use crate::{
         },
     },
     error::{ApiError, ApiResult},
-    server::state::{AppState, now_iso},
+    server::{
+        deserialize_double_option,
+        state::{AppState, now_iso},
+    },
 };
 
 pub fn require_bound_repo(project: &Project) -> ApiResult<()> {
@@ -325,8 +328,11 @@ pub struct UpdateProjectBody {
     pub color: Option<String>,
     pub visibility: Option<String>,
     pub git_provider: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub git_account_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub repo_binding: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub repo_url: Option<Option<String>>,
     pub storage_mode: Option<String>,
     pub git_ref: Option<String>,
@@ -365,13 +371,43 @@ pub async fn update_project(
         project.visibility = v;
     }
     if body.git_provider.is_some() || body.repo_binding.is_some() || body.repo_url.is_some() {
+        let has_new_binding = body
+            .repo_binding
+            .as_ref()
+            .and_then(|o| o.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_new_url = body
+            .repo_url
+            .as_ref()
+            .and_then(|o| o.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        let binding_is_url = body
+            .repo_binding
+            .as_ref()
+            .and_then(|o| o.as_deref())
+            .map(str::trim)
+            .is_some_and(|b| {
+                b.starts_with("https://")
+                    || b.starts_with("http://")
+                    || b.starts_with("ssh://")
+                    || b.starts_with("git@")
+                    || b.starts_with("file://")
+            });
         let next_binding = match body.repo_binding {
             Some(opt) => opt,
+            None if has_new_url => None,
             None => project.repo_binding.clone(),
         };
         let next_url = match body.repo_url {
             Some(opt) => opt,
+            None if has_new_binding => None,
+            None if body.git_provider.is_some() && project.repo_binding.is_some() => None,
             None => project.repo_url.clone(),
+        };
+        let provider_arg = match body.git_provider.as_deref() {
+            Some(p) => Some(p),
+            None if (has_new_url && !has_new_binding) || binding_is_url => None,
+            None => Some(project.git_provider.as_str()),
         };
         let veco_base = state
             .config
@@ -380,9 +416,7 @@ pub async fn update_project(
             .as_ref()
             .map(|v| v.url.as_str());
         let repo = normalize_git_repo(
-            body.git_provider
-                .as_deref()
-                .or(Some(project.git_provider.as_str())),
+            provider_arg,
             next_binding.as_deref(),
             next_url.as_deref(),
             veco_base,
@@ -610,6 +644,7 @@ pub struct UpdateStateBody {
     pub category: Option<String>,
     pub color: Option<String>,
     pub position: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub wip_limit: Option<Option<i64>>,
     pub is_default: Option<bool>,
 }
@@ -739,6 +774,9 @@ pub async fn create_label(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let project = resolve_project(&state, &key).await?;
     principal.require_project_write(&project.key)?;
+    if body.global {
+        principal.require_admin()?;
+    }
     let name = body.name.trim();
     if name.is_empty() {
         return Err(ApiError::BadRequest("label name is required".into()));
@@ -772,9 +810,19 @@ pub async fn delete_label(
     let principal = state.authenticate(&headers, Some(peer)).await?;
     let project = resolve_project(&state, &key).await?;
     principal.require_project_write(&project.key)?;
-    sqlx::query("DELETE FROM labels WHERE id = ? AND (project_id = ? OR project_id IS NULL)")
-        .bind(&label_id)
-        .bind(&project.id)
+    let label: Label = sqlx::query_as(
+        "SELECT * FROM labels WHERE id = ? AND (project_id = ? OR project_id IS NULL)",
+    )
+    .bind(&label_id)
+    .bind(&project.id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("label not found".into()))?;
+    if label.project_id.is_none() {
+        principal.require_admin()?;
+    }
+    sqlx::query("DELETE FROM labels WHERE id = ?")
+        .bind(&label.id)
         .execute(&state.pool)
         .await?;
     Ok(Json(json!({ "deleted": label_id })))

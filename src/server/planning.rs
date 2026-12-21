@@ -16,6 +16,7 @@ use crate::{
     db::models::{Cycle, Milestone, Notification, TicketRow, TicketSummary, WorkflowState},
     error::{ApiError, ApiResult},
     server::{
+        deserialize_double_option,
         projects::resolve_project,
         state::{AppState, now_iso},
         tickets::{hydrate_summaries, resolve_ticket},
@@ -411,11 +412,16 @@ pub async fn create_milestone(
 pub struct UpdateMilestoneBody {
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub start_date: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub target_date: Option<Option<String>>,
     pub status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub bank_cache: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub bank_repo: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub bank_version: Option<Option<String>>,
 }
 
