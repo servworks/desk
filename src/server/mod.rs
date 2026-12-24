@@ -1,8 +1,11 @@
 pub mod admin;
+pub mod artifacts;
 pub mod auth_api;
+pub mod checks;
 pub mod integrations;
 pub mod ops;
 pub mod planning;
+pub mod plans;
 pub mod projects;
 pub mod reports;
 pub mod schema;
@@ -70,6 +73,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/tokens/{jti}/rotate", post(auth_api::rotate_token))
         .route("/admin/backup", post(auth_api::admin_backup))
+        .route(
+            "/admin/artifacts/sweep",
+            post(artifacts::admin_sweep_artifacts),
+        )
         .route(
             "/internal/revocations",
             post(auth_api::receive_revocation_webhook),
@@ -221,6 +228,28 @@ pub fn build_router(state: AppState) -> Router {
             get(planning::milestone_changelog),
         )
         .route("/projects/{key}/triage", get(planning::list_triage))
+        // Deterministic plans, waves, frontier & project artifacts
+        .route(
+            "/projects/{key}/plans/validate",
+            post(plans::validate_plan_handler),
+        )
+        .route(
+            "/projects/{key}/plans/apply",
+            post(plans::apply_plan_handler),
+        )
+        .route("/projects/{key}/plans", get(plans::list_plans))
+        .route("/projects/{key}/ready", get(tickets::ready_tickets))
+        .route("/projects/{key}/blocked", get(tickets::blocked_tickets))
+        .route(
+            "/projects/{key}/artifacts",
+            get(artifacts::list_project_artifacts),
+        )
+        .route("/plans/{key}", get(plans::get_plan))
+        .route("/plans/{key}/waves", get(plans::get_plan_waves))
+        .route(
+            "/plans/{key}/artifacts",
+            get(artifacts::list_plan_artifacts).post(artifacts::upload_plan_artifact),
+        )
         // Tickets & subresources
         .route(
             "/tickets",
@@ -248,6 +277,19 @@ pub fn build_router(state: AppState) -> Router {
             delete(tickets::remove_watcher),
         )
         .route("/tickets/{key}/context", get(tickets::get_ticket_context))
+        .route("/tickets/{key}/claim", post(tickets::claim_ticket))
+        .route("/tickets/{key}/heartbeat", post(tickets::heartbeat_ticket))
+        .route("/tickets/{key}/release", post(tickets::release_ticket))
+        .route("/tickets/{key}/close", post(tickets::close_ticket))
+        .route(
+            "/tickets/{key}/checks",
+            get(checks::list_checks).post(checks::create_check),
+        )
+        .route("/tickets/{key}/checks/{id}", delete(checks::delete_check))
+        .route(
+            "/tickets/{key}/checks/{id}/report",
+            post(checks::report_check),
+        )
         .route(
             "/tickets/{key}/triage/{action}",
             post(planning::triage_action),
@@ -287,11 +329,19 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/tickets/{key}/attachments",
-            get(tickets::list_attachments).post(tickets::upload_attachment),
+            get(artifacts::list_ticket_artifacts).post(artifacts::upload_ticket_artifact),
         )
         .route(
             "/tickets/{key}/attachments/{id}",
-            get(tickets::download_attachment).delete(tickets::delete_attachment),
+            get(artifacts::download_ticket_artifact).delete(artifacts::delete_artifact),
+        )
+        .route(
+            "/artifacts/{id}",
+            patch(artifacts::update_artifact).delete(artifacts::delete_artifact),
+        )
+        .route(
+            "/artifacts/{id}/download",
+            get(artifacts::download_ticket_artifact),
         )
         .route(
             "/tickets/{key}/worklogs",
@@ -506,9 +556,10 @@ pub async fn run_serve(config_path: PathBuf, check_config: bool) -> Result<()> {
         });
     }
 
-    // Background SLA breach sweep + daily cycle snapshots.
+    // Background SLA breach sweep, daily cycle snapshots, and hourly artifact TTL GC.
     {
         let pool_sla = state.pool.clone();
+        let store_gc = state.store.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
             let mut tick_count: u64 = 0;
@@ -517,6 +568,18 @@ pub async fn run_serve(config_path: PathBuf, check_config: bool) -> Result<()> {
                 let _ = crate::domain::sla::sweep_sla_breaches(&pool_sla).await;
                 if tick_count.is_multiple_of(60) {
                     let _ = reports::record_daily_cycle_snapshots(&pool_sla).await;
+                    match crate::storage::gc::sweep_expired_artifacts(&pool_sla, &store_gc).await {
+                        Ok(rep) if rep.marked_expired > 0 || rep.deleted_blobs > 0 => {
+                            tracing::info!(
+                                marked_expired = rep.marked_expired,
+                                deleted_blobs = rep.deleted_blobs,
+                                kept_shared = rep.kept_shared_blobs,
+                                "swept expired artifacts"
+                            );
+                        }
+                        Err(err) => tracing::warn!(%err, "artifact GC sweep failed"),
+                        _ => {}
+                    }
                 }
                 tick_count = tick_count.wrapping_add(1);
             }

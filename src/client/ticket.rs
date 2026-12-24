@@ -6,7 +6,10 @@ use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::client::http::ApiClient;
+use crate::client::{
+    config::{read_local_git_project, resolve_cwd_project_with_api},
+    http::ApiClient,
+};
 
 #[derive(Debug, Subcommand)]
 pub enum TicketCommand {
@@ -168,6 +171,81 @@ pub enum TicketCommand {
     },
     /// Fetch compact agent-ready context bundle for a ticket
     Context { key: String },
+    /// List unblocked, unclaimed ready tickets sorted by execution wave
+    Ready {
+        #[arg(short = 'p', long)]
+        project: Option<String>,
+        #[arg(long)]
+        plan: Option<String>,
+        #[arg(long)]
+        wave: Option<i64>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    /// List blocked tickets and their blocking keys
+    Blocked {
+        #[arg(short = 'p', long)]
+        project: Option<String>,
+        #[arg(long)]
+        plan: Option<String>,
+    },
+    /// Atomically claim a ticket lease for an agent
+    Claim {
+        key: String,
+        #[arg(long, env = "DESK_AGENT")]
+        agent: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long, default_value = "30m")]
+        ttl: String,
+    },
+    /// Extend an active ticket lease
+    Heartbeat {
+        key: String,
+        #[arg(long, env = "DESK_AGENT")]
+        agent: Option<String>,
+        #[arg(long, default_value = "30m")]
+        ttl: String,
+    },
+    /// Release an active ticket lease
+    Release {
+        key: String,
+        #[arg(long, env = "DESK_AGENT")]
+        agent: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Run or report verification checks on a ticket
+    Verify {
+        key: String,
+        #[arg(long)]
+        check: Option<String>,
+        #[arg(long)]
+        run: bool,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        log: Option<PathBuf>,
+    },
+    /// Close a ticket (enforcing required checks unless --force) and show newly unlocked work
+    Close {
+        key: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        resolution: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Manage verification checks on a ticket
+    #[command(subcommand)]
+    Check(TicketCheckCommand),
     /// List ticket activity log
     Activity { key: String },
     /// Manage project triage queue
@@ -179,8 +257,8 @@ pub enum TicketCommand {
     /// Manage ticket checklist items
     #[command(subcommand)]
     Checklist(ChecklistCommand),
-    /// Manage typed ticket links
-    #[command(subcommand)]
+    /// Manage typed ticket links and dependencies
+    #[command(alias = "dep", subcommand)]
     Link(LinkCommand),
     /// Manage developer links (commits, PRs, patches, CI runs)
     #[command(name = "dev-link", subcommand)]
@@ -188,12 +266,42 @@ pub enum TicketCommand {
     /// Manage ticket watchers
     #[command(subcommand)]
     Watch(WatchCommand),
-    /// Manage file attachments on tickets
-    #[command(subcommand)]
+    /// Manage typed artifacts and file attachments on tickets
+    #[command(alias = "artifact", subcommand)]
     Attachment(AttachmentCommand),
     /// Manage worklogs / time tracking on tickets
     #[command(subcommand)]
     Worklog(WorklogCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TicketCheckCommand {
+    /// List verification checks on a ticket
+    #[command(alias = "list")]
+    Ls { key: String },
+    /// Add or update a verification check on a ticket
+    #[command(aliases = ["create", "new"])]
+    Add {
+        key: String,
+        check_key: String,
+        #[arg(long)]
+        kind: String,
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long)]
+        artifact_kind: Option<String>,
+        #[arg(long)]
+        cast_repo: Option<String>,
+        #[arg(long)]
+        cast_attr: Option<String>,
+        #[arg(long)]
+        optional: bool,
+    },
+    /// Remove a verification check from a ticket
+    #[command(aliases = ["delete", "remove"])]
+    Rm { key: String, id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -279,7 +387,11 @@ pub enum LinkCommand {
         relates: Option<String>,
         #[arg(long)]
         duplicates: Option<String>,
+        #[arg(long)]
+        discovered_from: Option<String>,
     },
+    /// Render upstream blockers and downstream dependents for a ticket
+    Tree { key: String },
     #[command(aliases = ["delete", "remove"])]
     Rm { key: String, id: String },
 }
@@ -331,9 +443,37 @@ pub enum WatchCommand {
 #[derive(Debug, Subcommand)]
 pub enum AttachmentCommand {
     #[command(alias = "list")]
-    Ls { key: String },
+    Ls {
+        key: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        include_expired: bool,
+    },
     #[command(aliases = ["add", "create"])]
-    Upload { key: String, file: PathBuf },
+    Upload {
+        key: String,
+        file: PathBuf,
+        #[arg(long, default_value = "attachment")]
+        kind: String,
+        /// Retention TTL (e.g. 30d, 7, forever)
+        #[arg(long, conflicts_with = "forever")]
+        ttl: Option<String>,
+        /// Never expire this artifact
+        #[arg(long, conflicts_with = "ttl")]
+        forever: bool,
+        /// Pin this artifact so it is exempt from TTL GC
+        #[arg(long)]
+        pin: bool,
+    },
+    /// Pin an artifact so it never expires
+    Pin { id: String },
+    /// Unpin an artifact (optionally setting a TTL)
+    Unpin {
+        id: String,
+        #[arg(long)]
+        ttl: Option<String>,
+    },
     #[command(alias = "get")]
     Download {
         key: String,
@@ -377,6 +517,43 @@ pub fn parse_worklog_minutes(raw: &str) -> Result<i64> {
     Ok(dur.as_secs().div_ceil(60) as i64)
 }
 
+pub fn parse_ttl_seconds(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<i64>() {
+        return Ok(secs);
+    }
+    let dur = humantime::parse_duration(trimmed)
+        .with_context(|| format!("invalid TTL duration {raw:?} (expected e.g. 30m, 2h, 900s)"))?;
+    Ok(dur.as_secs() as i64)
+}
+
+pub fn parse_ttl_days(raw: &str) -> Result<(Option<i64>, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("forever") || trimmed == "0" {
+        return Ok((None, true));
+    }
+    if let Ok(days) = trimmed.parse::<i64>() {
+        if days < 1 {
+            bail!("TTL days must be >= 1 or 'forever'");
+        }
+        return Ok((Some(days), false));
+    }
+    if let Some(num) = trimmed
+        .strip_suffix('d')
+        .or_else(|| trimmed.strip_suffix('D'))
+        && let Ok(days) = num.trim().parse::<i64>()
+    {
+        if days < 1 {
+            bail!("TTL days must be >= 1 or 'forever'");
+        }
+        return Ok((Some(days), false));
+    }
+    let dur = humantime::parse_duration(trimmed)
+        .with_context(|| format!("invalid TTL {raw:?} (expected e.g. 30d, 14, forever)"))?;
+    let days = dur.as_secs().div_ceil(86_400).max(1) as i64;
+    Ok((Some(days), false))
+}
+
 pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: TicketCommand) -> Result<()> {
     match cmd {
         TicketCommand::Ls {
@@ -396,8 +573,9 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: TicketCommand) -> Re
             }
             let limit_s = limit.map(|v| v.to_string());
             let offset_s = offset.map(|v| v.to_string());
+            let resolved_project = project.or_else(read_local_git_project);
             let mut params: Vec<(&str, &str)> = Vec::new();
-            if let Some(ref p) = project {
+            if let Some(ref p) = resolved_project {
                 params.push(("project", p.as_str()));
             }
             if !dql.trim().is_empty() {
@@ -884,6 +1062,262 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: TicketCommand) -> Re
                 );
             })
         }
+        TicketCommand::Ready {
+            project,
+            plan,
+            wave,
+            kind,
+            label,
+            limit,
+        } => {
+            let proj = resolve_cwd_project_with_api(api, project.as_deref()).await?;
+            let wave_s = wave.map(|w| w.to_string());
+            let limit_s = limit.to_string();
+            let mut params: Vec<(&str, &str)> = vec![("limit", limit_s.as_str())];
+            if let Some(ref p) = plan {
+                params.push(("plan", p.as_str()));
+            }
+            if let Some(ref w) = wave_s {
+                params.push(("wave", w.as_str()));
+            }
+            if let Some(ref k) = kind {
+                params.push(("kind", k.as_str()));
+            }
+            if let Some(ref l) = label {
+                params.push(("label", l.as_str()));
+            }
+            let val = api
+                .api_json(Method::GET, &["projects", &proj, "ready"], &params, None)
+                .await?;
+            emit_output(global, &val, |fmt| {
+                let mut t = Table::new(&["KEY", "WAVE", "PRIORITY", "KIND", "UNBLOCKS", "TITLE"]);
+                if let Some(arr) = val.as_array() {
+                    for entry in arr {
+                        let tk = &entry["ticket"];
+                        let w = tk["wave_index"]
+                            .as_i64()
+                            .map(|n| format!("W{n}"))
+                            .unwrap_or_else(|| "-".into());
+                        let unblocks = entry["unblocks_count"].to_string();
+                        t.row([
+                            tk["key_text"].as_str().unwrap_or("-"),
+                            w.as_str(),
+                            tk["priority"].as_str().unwrap_or("-"),
+                            tk["kind"].as_str().unwrap_or("-"),
+                            unblocks.as_str(),
+                            tk["title"].as_str().unwrap_or("-"),
+                        ]);
+                    }
+                }
+                t.print(fmt);
+            })
+        }
+        TicketCommand::Blocked { project, plan } => {
+            let proj = resolve_cwd_project_with_api(api, project.as_deref()).await?;
+            let mut params: Vec<(&str, &str)> = Vec::new();
+            if let Some(ref p) = plan {
+                params.push(("plan", p.as_str()));
+            }
+            let val = api
+                .api_json(Method::GET, &["projects", &proj, "blocked"], &params, None)
+                .await?;
+            emit_output(global, &val, |fmt| {
+                let mut t = Table::new(&["KEY", "WAVE", "STATE", "BLOCKED_BY", "TITLE"]);
+                if let Some(arr) = val.as_array() {
+                    for entry in arr {
+                        let tk = &entry["ticket"];
+                        let w = tk["wave_index"]
+                            .as_i64()
+                            .map(|n| format!("W{n}"))
+                            .unwrap_or_else(|| "-".into());
+                        let blockers = entry["blockers"]
+                            .as_array()
+                            .map(|b| {
+                                b.iter()
+                                    .filter_map(|x| x["key"].as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_else(|| "-".into());
+                        t.row([
+                            tk["key_text"].as_str().unwrap_or("-"),
+                            w.as_str(),
+                            tk["state_name"].as_str().unwrap_or("-"),
+                            blockers.as_str(),
+                            tk["title"].as_str().unwrap_or("-"),
+                        ]);
+                    }
+                }
+                t.print(fmt);
+            })
+        }
+        TicketCommand::Claim {
+            key,
+            agent,
+            branch,
+            ttl,
+        } => {
+            let ttl_seconds = parse_ttl_seconds(&ttl)?;
+            let val = api
+                .api_json(
+                    Method::POST,
+                    &["tickets", &key, "claim"],
+                    &[],
+                    Some(json!({
+                        "agent_id": agent,
+                        "branch": branch,
+                        "ttl_seconds": ttl_seconds,
+                    })),
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                let tk = &val["ticket"];
+                print_kv(
+                    &[
+                        ("Key", tk["key_text"].as_str().unwrap_or(&key).to_owned()),
+                        ("State", tk["state_name"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Claimed By",
+                            tk["claimed_by"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                        (
+                            "Agent",
+                            tk["claim_agent_id"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                        (
+                            "Branch",
+                            tk["claim_branch"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                        (
+                            "Expires At",
+                            tk["claim_expires_at"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                    ],
+                    fmt,
+                );
+            })
+        }
+        TicketCommand::Heartbeat { key, agent, ttl } => {
+            let ttl_seconds = parse_ttl_seconds(&ttl)?;
+            let val = api
+                .api_json(
+                    Method::POST,
+                    &["tickets", &key, "heartbeat"],
+                    &[],
+                    Some(json!({
+                        "agent_id": agent,
+                        "ttl_seconds": ttl_seconds,
+                    })),
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("Key", val["key"].as_str().unwrap_or(&key).to_owned()),
+                        (
+                            "Claimed By",
+                            val["claimed_by"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                        (
+                            "Agent",
+                            val["claim_agent_id"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                        (
+                            "Expires At",
+                            val["claim_expires_at"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                    ],
+                    fmt,
+                );
+            })
+        }
+        TicketCommand::Release { key, agent, force } => {
+            let val = api
+                .api_json(
+                    Method::POST,
+                    &["tickets", &key, "release"],
+                    &[],
+                    Some(json!({
+                        "agent_id": agent,
+                        "force": force,
+                    })),
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("Key", val["key"].as_str().unwrap_or(&key).to_owned()),
+                        ("Released", val["released"].to_string()),
+                    ],
+                    fmt,
+                );
+            })
+        }
+        TicketCommand::Verify {
+            key,
+            check,
+            run,
+            status,
+            summary,
+            log,
+        } => run_verify(api, global, key, check, run, status, summary, log).await,
+        TicketCommand::Close {
+            key,
+            reason,
+            resolution,
+            force,
+        } => {
+            let val = api
+                .api_json(
+                    Method::POST,
+                    &["tickets", &key, "close"],
+                    &[],
+                    Some(json!({
+                        "reason": reason,
+                        "resolution": resolution,
+                        "force": force,
+                    })),
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                let tk = &val["ticket"];
+                print_kv(
+                    &[
+                        ("Key", tk["key_text"].as_str().unwrap_or(&key).to_owned()),
+                        ("State", tk["state_name"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Resolution",
+                            tk["resolution"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                        (
+                            "Reason",
+                            tk["close_reason"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                    ],
+                    fmt,
+                );
+                if let Some(unlocked) = val["unlocked_ready"].as_array()
+                    && !unlocked.is_empty()
+                {
+                    println!("\nUnlocked Ready Tickets:");
+                    let mut t = Table::new(&["KEY", "WAVE", "PRIORITY", "TITLE"]);
+                    for u in unlocked {
+                        let w = u["wave_index"]
+                            .as_i64()
+                            .map(|n| format!("W{n}"))
+                            .unwrap_or_else(|| "-".into());
+                        t.row([
+                            u["key_text"].as_str().unwrap_or("-"),
+                            w.as_str(),
+                            u["priority"].as_str().unwrap_or("-"),
+                            u["title"].as_str().unwrap_or("-"),
+                        ]);
+                    }
+                    t.print(fmt);
+                }
+            })
+        }
+        TicketCommand::Check(sub) => run_check(api, global, sub).await,
         TicketCommand::Activity { key } => {
             let val = api
                 .api_json(Method::GET, &["tickets", &key, "activity"], &[], None)
@@ -1224,6 +1658,7 @@ async fn run_link(api: &ApiClient, global: &GlobalArgs, cmd: LinkCommand) -> Res
             blocks,
             relates,
             duplicates,
+            discovered_from,
         } => {
             let (resolved_kind, resolved_target) = if let Some(t) = blocks {
                 ("blocks".to_owned(), t)
@@ -1231,10 +1666,14 @@ async fn run_link(api: &ApiClient, global: &GlobalArgs, cmd: LinkCommand) -> Res
                 ("relates_to".to_owned(), t)
             } else if let Some(t) = duplicates {
                 ("duplicates".to_owned(), t)
+            } else if let Some(t) = discovered_from {
+                ("discovered_from".to_owned(), t)
             } else if let (Some(k), Some(t)) = (kind, target) {
                 (k, t)
             } else {
-                bail!("specify --kind + --target, or one of --blocks, --relates, --duplicates");
+                bail!(
+                    "specify --kind + --target, or one of --blocks, --relates, --duplicates, --discovered-from"
+                );
             };
             let val = api
                 .api_json(
@@ -1254,6 +1693,108 @@ async fn run_link(api: &ApiClient, global: &GlobalArgs, cmd: LinkCommand) -> Res
                     ],
                     fmt,
                 );
+            })
+        }
+        LinkCommand::Tree { key } => {
+            let ticket_val = api
+                .api_json(Method::GET, &["tickets", &key], &[], None)
+                .await?;
+            let links_val = api
+                .api_json(Method::GET, &["tickets", &key, "links"], &[], None)
+                .await?;
+            let mut blockers = Vec::new();
+            let mut dependents = Vec::new();
+            let mut other = Vec::new();
+            if let Some(arr) = links_val.as_array() {
+                for l in arr {
+                    let kind = l["kind"].as_str().unwrap_or("");
+                    let dir = l["direction"].as_str().unwrap_or("");
+                    if dir == "incoming" && kind == "blocked_by" {
+                        blockers.push(l.clone());
+                    } else if dir == "outgoing" && kind == "blocks" {
+                        dependents.push(l.clone());
+                    } else {
+                        other.push(l.clone());
+                    }
+                }
+            }
+            let combined = json!({
+                "ticket": ticket_val["ticket"],
+                "upstream_blockers": blockers,
+                "downstream_dependents": dependents,
+                "other_links": other,
+            });
+            emit_output(global, &combined, |_| {
+                let tk = &combined["ticket"];
+                println!(
+                    "{}  {} [{}]",
+                    tk["key_text"].as_str().unwrap_or(&key),
+                    tk["title"].as_str().unwrap_or("-"),
+                    tk["state_slug"].as_str().unwrap_or("-"),
+                );
+                let up = combined["upstream_blockers"].as_array();
+                let down = combined["downstream_dependents"].as_array();
+                let oth = combined["other_links"].as_array();
+                println!("├── Blocked by (upstream):");
+                if let Some(arr) = up
+                    && !arr.is_empty()
+                {
+                    for (i, item) in arr.iter().enumerate() {
+                        let b = if i + 1 == arr.len() {
+                            "└──"
+                        } else {
+                            "├──"
+                        };
+                        println!(
+                            "│   {b} {}  {}",
+                            item["peer_key"].as_str().unwrap_or("-"),
+                            item["peer_title"].as_str().unwrap_or("-")
+                        );
+                    }
+                } else {
+                    println!("│   └── (none)");
+                }
+                let has_other = oth.is_some_and(|a| !a.is_empty());
+                let down_b = if has_other { "├──" } else { "└──" };
+                let down_c = if has_other { "│   " } else { "    " };
+                println!("{down_b} Blocks (downstream):");
+                if let Some(arr) = down
+                    && !arr.is_empty()
+                {
+                    for (i, item) in arr.iter().enumerate() {
+                        let b = if i + 1 == arr.len() {
+                            "└──"
+                        } else {
+                            "├──"
+                        };
+                        println!(
+                            "{down_c}{b} {}  {}",
+                            item["peer_key"].as_str().unwrap_or("-"),
+                            item["peer_title"].as_str().unwrap_or("-")
+                        );
+                    }
+                } else {
+                    println!("{down_c}└── (none)");
+                }
+                if let Some(arr) = oth
+                    && !arr.is_empty()
+                {
+                    println!("└── Other links:");
+                    for (i, item) in arr.iter().enumerate() {
+                        let b = if i + 1 == arr.len() {
+                            "└──"
+                        } else {
+                            "├──"
+                        };
+                        println!(
+                            "    {b} [{} {}] {}  {}",
+                            item["kind"].as_str().unwrap_or("-"),
+                            item["direction"].as_str().unwrap_or("-"),
+                            item["peer_key"].as_str().unwrap_or("-"),
+                            item["peer_title"].as_str().unwrap_or("-")
+                        );
+                    }
+                }
             })
         }
         LinkCommand::Rm { key, id } => {
@@ -1412,45 +1953,172 @@ async fn run_attachment(
     cmd: AttachmentCommand,
 ) -> Result<()> {
     match cmd {
-        AttachmentCommand::Ls { key } => {
+        AttachmentCommand::Ls {
+            key,
+            kind,
+            include_expired,
+        } => {
+            let mut params: Vec<(&str, &str)> = Vec::new();
+            if let Some(ref k) = kind {
+                params.push(("kind", k.as_str()));
+            }
+            if include_expired {
+                params.push(("include_expired", "true"));
+            }
             let val = api
-                .api_json(Method::GET, &["tickets", &key, "attachments"], &[], None)
+                .api_json(
+                    Method::GET,
+                    &["tickets", &key, "attachments"],
+                    &params,
+                    None,
+                )
                 .await?;
             emit_output(global, &val, |fmt| {
-                let mut t = Table::new(&["ID", "FILENAME", "SIZE", "UPLOADED_BY", "CREATED_AT"]);
+                let mut t = Table::new(&[
+                    "ID", "KIND", "FILENAME", "SIZE", "STATE", "PINNED", "EXPIRES",
+                ]);
                 if let Some(arr) = val.as_array() {
                     for a in arr {
+                        let size = a["size_bytes"].to_string();
+                        let pinned = if a["pinned"].as_i64().unwrap_or(0) != 0 {
+                            "yes"
+                        } else {
+                            "no"
+                        };
+                        let expires = a["expires_at"].as_str().unwrap_or("forever");
                         t.row([
                             a["id"].as_str().unwrap_or("-"),
+                            a["kind"].as_str().unwrap_or("attachment"),
                             a["filename"].as_str().unwrap_or("-"),
-                            &a["size_bytes"].to_string(),
-                            a["uploaded_by"].as_str().unwrap_or("-"),
-                            a["created_at"].as_str().unwrap_or("-"),
+                            size.as_str(),
+                            a["state"].as_str().unwrap_or("active"),
+                            pinned,
+                            expires,
                         ]);
                     }
                 }
                 t.print(fmt);
             })
         }
-        AttachmentCommand::Upload { key, file } => {
+        AttachmentCommand::Upload {
+            key,
+            file,
+            kind,
+            ttl,
+            forever,
+            pin,
+        } => {
             let bytes = std::fs::read(&file)
                 .with_context(|| format!("reading attachment {}", file.display()))?;
             let name = file
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("attachment.bin");
+            let mut ttl_days_opt: Option<i64> = None;
+            let mut effective_forever = forever;
+            if let Some(ref raw_ttl) = ttl {
+                let (days, is_forever) = parse_ttl_days(raw_ttl)?;
+                ttl_days_opt = days;
+                if is_forever {
+                    effective_forever = true;
+                }
+            }
+            let ttl_days_str = ttl_days_opt.map(|d| d.to_string());
+            let mut fields: Vec<(&str, &str)> = vec![("kind", kind.as_str())];
+            if pin {
+                fields.push(("pinned", "true"));
+            }
+            if effective_forever {
+                fields.push(("forever", "true"));
+            } else if let Some(ref ds) = ttl_days_str {
+                fields.push(("ttl_days", ds.as_str()));
+            }
             let val = api
-                .api_upload_file(&["tickets", &key, "attachments"], name, bytes)
+                .api_upload_file_with_fields(
+                    &["tickets", &key, "attachments"],
+                    name,
+                    bytes,
+                    &fields,
+                )
                 .await?;
             emit_output(global, &val, |fmt| {
                 print_kv(
                     &[
                         ("ID", val["id"].as_str().unwrap_or("-").to_owned()),
+                        ("Kind", val["kind"].as_str().unwrap_or(&kind).to_owned()),
                         (
                             "Filename",
                             val["filename"].as_str().unwrap_or(name).to_owned(),
                         ),
                         ("Bytes", val["size_bytes"].to_string()),
+                        (
+                            "Pinned",
+                            if val["pinned"].as_i64().unwrap_or(0) != 0 {
+                                "yes".into()
+                            } else {
+                                "no".into()
+                            },
+                        ),
+                        (
+                            "Expires",
+                            val["expires_at"].as_str().unwrap_or("forever").to_owned(),
+                        ),
+                    ],
+                    fmt,
+                );
+            })
+        }
+        AttachmentCommand::Pin { id } => {
+            let val = api
+                .api_json(
+                    Method::PATCH,
+                    &["artifacts", &id],
+                    &[],
+                    Some(json!({ "pinned": true })),
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("ID", val["id"].as_str().unwrap_or(&id).to_owned()),
+                        ("Pinned", "yes".to_owned()),
+                        (
+                            "Expires",
+                            val["expires_at"].as_str().unwrap_or("forever").to_owned(),
+                        ),
+                    ],
+                    fmt,
+                );
+            })
+        }
+        AttachmentCommand::Unpin { id, ttl } => {
+            let mut body = serde_json::Map::new();
+            body.insert("pinned".into(), json!(false));
+            if let Some(ref raw_ttl) = ttl {
+                let (days, is_forever) = parse_ttl_days(raw_ttl)?;
+                if is_forever {
+                    body.insert("forever".into(), json!(true));
+                } else if let Some(d) = days {
+                    body.insert("ttl_days".into(), json!(d));
+                }
+            }
+            let val = api
+                .api_json(
+                    Method::PATCH,
+                    &["artifacts", &id],
+                    &[],
+                    Some(Value::Object(body)),
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("ID", val["id"].as_str().unwrap_or(&id).to_owned()),
+                        ("Pinned", "no".to_owned()),
+                        (
+                            "Expires",
+                            val["expires_at"].as_str().unwrap_or("forever").to_owned(),
+                        ),
                     ],
                     fmt,
                 );
@@ -1489,6 +2157,297 @@ async fn run_attachment(
                 .await?;
             emit_output(global, &val, |fmt| {
                 print_kv(&[("Deleted attachment", id)], fmt);
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_verify(
+    api: &ApiClient,
+    global: &GlobalArgs,
+    key: String,
+    check: Option<String>,
+    run: bool,
+    status: Option<String>,
+    summary: Option<String>,
+    log: Option<PathBuf>,
+) -> Result<()> {
+    if run {
+        let checks_val = api
+            .api_json(Method::GET, &["tickets", &key, "checks"], &[], None)
+            .await?;
+        let all_checks = checks_val
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("unexpected checks response"))?;
+        let targets: Vec<&Value> = all_checks
+            .iter()
+            .filter(|c| {
+                if let Some(ref target_key) = check {
+                    c["check_key"].as_str() == Some(target_key.as_str())
+                        || c["id"].as_str() == Some(target_key.as_str())
+                } else {
+                    c["kind"].as_str() == Some("command")
+                }
+            })
+            .collect();
+        if targets.is_empty() {
+            bail!("no matching command verification checks found on {key}");
+        }
+
+        let mut results = Vec::new();
+        let mut any_failed = false;
+        for chk in targets {
+            let chk_key = chk["check_key"].as_str().unwrap_or("check");
+            let chk_kind = chk["kind"].as_str().unwrap_or("");
+            if chk_kind != "command" {
+                bail!(
+                    "check {chk_key:?} has kind {chk_kind:?}, which cannot be executed with --run"
+                );
+            }
+            let cfg: Value = chk["config_json"]
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let cmd_str = cfg["command"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("check {chk_key:?} has no command configured"))?;
+
+            let output = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd_str)
+                .output()
+                .await
+                .with_context(|| format!("executing check {chk_key:?}: {cmd_str}"))?;
+
+            let mut combined_log = Vec::new();
+            combined_log.extend_from_slice(&output.stdout);
+            if !output.stderr.is_empty() {
+                if !combined_log.is_empty() && !combined_log.ends_with(b"\n") {
+                    combined_log.push(b'\n');
+                }
+                combined_log.extend_from_slice(&output.stderr);
+            }
+
+            let artifact_id = if !combined_log.is_empty() {
+                let log_name = format!("check-{chk_key}.log");
+                let uploaded = api
+                    .api_upload_file_with_fields(
+                        &["tickets", &key, "attachments"],
+                        &log_name,
+                        combined_log,
+                        &[("kind", "log")],
+                    )
+                    .await?;
+                uploaded["id"].as_str().map(ToOwned::to_owned)
+            } else {
+                None
+            };
+
+            let passed = output.status.success();
+            if !passed {
+                any_failed = true;
+            }
+            let reported_status = if passed { "pass" } else { "fail" };
+            let exit_code = output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into());
+            let rep_summary = summary
+                .clone()
+                .unwrap_or_else(|| format!("exit={exit_code} ({cmd_str})"));
+
+            let reported = api
+                .api_json(
+                    Method::POST,
+                    &["tickets", &key, "checks", chk_key, "report"],
+                    &[],
+                    Some(json!({
+                        "status": reported_status,
+                        "summary": rep_summary,
+                        "artifact_id": artifact_id,
+                    })),
+                )
+                .await?;
+            results.push(reported);
+        }
+
+        let out = Value::Array(results);
+        emit_output(global, &out, |fmt| {
+            let mut t = Table::new(&["CHECK", "STATUS", "ARTIFACT", "SUMMARY"]);
+            if let Some(arr) = out.as_array() {
+                for r in arr {
+                    t.row([
+                        r["check_key"].as_str().unwrap_or("-"),
+                        r["status"].as_str().unwrap_or("-"),
+                        r["last_artifact_id"].as_str().unwrap_or("-"),
+                        r["last_output_summary"].as_str().unwrap_or("-"),
+                    ]);
+                }
+            }
+            t.print(fmt);
+        })?;
+        if any_failed {
+            bail!("one or more verification checks failed on {key}");
+        }
+        return Ok(());
+    }
+
+    let check_key = check
+        .ok_or_else(|| anyhow::anyhow!("--check <check_key> is required when not using --run"))?;
+    let reported_status = status.ok_or_else(|| {
+        anyhow::anyhow!(
+            "--status <pass|fail|running|skipped|pending> is required when not using --run"
+        )
+    })?;
+
+    let artifact_id = if let Some(log_path) = log {
+        let bytes = std::fs::read(&log_path)
+            .with_context(|| format!("reading log file {}", log_path.display()))?;
+        let fname = log_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("verify.log");
+        let uploaded = api
+            .api_upload_file_with_fields(
+                &["tickets", &key, "attachments"],
+                fname,
+                bytes,
+                &[("kind", "log")],
+            )
+            .await?;
+        uploaded["id"].as_str().map(ToOwned::to_owned)
+    } else {
+        None
+    };
+
+    let val = api
+        .api_json(
+            Method::POST,
+            &["tickets", &key, "checks", &check_key, "report"],
+            &[],
+            Some(json!({
+                "status": reported_status,
+                "summary": summary,
+                "artifact_id": artifact_id,
+            })),
+        )
+        .await?;
+    emit_output(global, &val, |fmt| {
+        print_kv(
+            &[
+                ("Ticket", key),
+                (
+                    "Check",
+                    val["check_key"].as_str().unwrap_or(&check_key).to_owned(),
+                ),
+                ("Status", val["status"].as_str().unwrap_or("-").to_owned()),
+                (
+                    "Artifact",
+                    val["last_artifact_id"].as_str().unwrap_or("-").to_owned(),
+                ),
+                (
+                    "Summary",
+                    val["last_output_summary"]
+                        .as_str()
+                        .unwrap_or("-")
+                        .to_owned(),
+                ),
+            ],
+            fmt,
+        );
+    })
+}
+
+async fn run_check(api: &ApiClient, global: &GlobalArgs, cmd: TicketCheckCommand) -> Result<()> {
+    match cmd {
+        TicketCheckCommand::Ls { key } => {
+            let val = api
+                .api_json(Method::GET, &["tickets", &key, "checks"], &[], None)
+                .await?;
+            emit_output(global, &val, |fmt| {
+                let mut t = Table::new(&["CHECK", "KIND", "REQ", "STATUS", "ACTOR", "LABEL"]);
+                if let Some(arr) = val.as_array() {
+                    for c in arr {
+                        t.row([
+                            c["check_key"].as_str().unwrap_or("-"),
+                            c["kind"].as_str().unwrap_or("-"),
+                            if c["required"].as_i64().unwrap_or(0) != 0 {
+                                "yes"
+                            } else {
+                                "no"
+                            },
+                            c["status"].as_str().unwrap_or("-"),
+                            c["last_actor"].as_str().unwrap_or("-"),
+                            c["label"].as_str().unwrap_or("-"),
+                        ]);
+                    }
+                }
+                t.print(fmt);
+            })
+        }
+        TicketCheckCommand::Add {
+            key,
+            check_key,
+            kind,
+            label,
+            command,
+            artifact_kind,
+            cast_repo,
+            cast_attr,
+            optional,
+        } => {
+            let mut cfg = serde_json::Map::new();
+            if let Some(c) = command {
+                cfg.insert("command".into(), json!(c));
+            }
+            if let Some(ak) = artifact_kind {
+                cfg.insert("artifact_kind".into(), json!(ak));
+            }
+            if let Some(cr) = cast_repo {
+                cfg.insert("cast_repo".into(), json!(cr));
+            }
+            if let Some(ca) = cast_attr {
+                cfg.insert("cast_attr".into(), json!(ca));
+            }
+            let val = api
+                .api_json(
+                    Method::POST,
+                    &["tickets", &key, "checks"],
+                    &[],
+                    Some(json!({
+                        "check_key": check_key,
+                        "kind": kind,
+                        "label": label,
+                        "config": Value::Object(cfg),
+                        "required": !optional,
+                    })),
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("ID", val["id"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Check",
+                            val["check_key"].as_str().unwrap_or(&check_key).to_owned(),
+                        ),
+                        ("Kind", val["kind"].as_str().unwrap_or(&kind).to_owned()),
+                        ("Status", val["status"].as_str().unwrap_or("-").to_owned()),
+                    ],
+                    fmt,
+                );
+            })
+        }
+        TicketCheckCommand::Rm { key, id } => {
+            let val = api
+                .api_json(Method::DELETE, &["tickets", &key, "checks", &id], &[], None)
+                .await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(&[("Deleted check", id)], fmt);
             })
         }
     }
@@ -1579,5 +2538,21 @@ async fn run_worklog(api: &ApiClient, global: &GlobalArgs, cmd: WorklogCommand) 
                 print_kv(&[("Deleted worklog", id)], fmt);
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ttl_helpers_handle_durations_days_and_forever() {
+        assert_eq!(parse_ttl_seconds("30m").unwrap(), 1800);
+        assert_eq!(parse_ttl_seconds("120").unwrap(), 120);
+        assert_eq!(parse_ttl_days("30d").unwrap(), (Some(30), false));
+        assert_eq!(parse_ttl_days("7").unwrap(), (Some(7), false));
+        assert_eq!(parse_ttl_days("48h").unwrap(), (Some(2), false));
+        assert_eq!(parse_ttl_days("forever").unwrap(), (None, true));
+        assert!(parse_ttl_days("-1").is_err());
     }
 }

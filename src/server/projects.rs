@@ -105,6 +105,10 @@ pub struct CreateProjectBody {
     pub storage_mode: Option<String>,
     #[serde(default)]
     pub git_ref: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub artifact_retention_days: Option<Option<i64>>,
+    #[serde(default)]
+    pub require_checks_on_close: Option<bool>,
 }
 
 pub async fn create_project(
@@ -139,6 +143,14 @@ pub async fn create_project(
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let git_ref = validate_git_ref(body.git_ref.as_deref().unwrap_or(DEFAULT_GIT_REF))
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let artifact_retention_days = body.artifact_retention_days.unwrap_or(Some(30));
+    if let Some(days) = artifact_retention_days
+        && days < 1
+    {
+        return Err(ApiError::BadRequest(
+            "artifact_retention_days must be >= 1 or null for forever".into(),
+        ));
+    }
 
     let now = now_iso();
     let project = Project {
@@ -160,6 +172,12 @@ pub async fn create_project(
         last_git_sync_sha: None,
         last_git_sync_error: None,
         enforce_transitions: 0,
+        artifact_retention_days,
+        require_checks_on_close: if body.require_checks_on_close.unwrap_or(true) {
+            1
+        } else {
+            0
+        },
         archived_at: None,
         created_at: now.clone(),
         updated_at: now,
@@ -169,8 +187,9 @@ pub async fn create_project(
     sqlx::query(
         concat!(
             "INSERT INTO projects (id, key, name, description, icon, color, visibility, next_issue_number, ",
-            "git_provider, git_account_id, repo_binding, repo_url, storage_mode, git_ref, created_at, updated_at) ",
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "git_provider, git_account_id, repo_binding, repo_url, storage_mode, git_ref, ",
+            "artifact_retention_days, require_checks_on_close, created_at, updated_at) ",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ),
     )
     .bind(&project.id)
@@ -186,6 +205,8 @@ pub async fn create_project(
     .bind(&project.repo_url)
     .bind(&project.storage_mode)
     .bind(&project.git_ref)
+    .bind(project.artifact_retention_days)
+    .bind(project.require_checks_on_close)
     .bind(&project.created_at)
     .bind(&project.updated_at)
     .execute(&mut *tx)
@@ -337,6 +358,9 @@ pub struct UpdateProjectBody {
     pub storage_mode: Option<String>,
     pub git_ref: Option<String>,
     pub enforce_transitions: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub artifact_retention_days: Option<Option<i64>>,
+    pub require_checks_on_close: Option<bool>,
     pub archived: Option<bool>,
 }
 
@@ -450,6 +474,19 @@ pub async fn update_project(
     if let Some(et) = body.enforce_transitions {
         project.enforce_transitions = if et { 1 } else { 0 };
     }
+    if let Some(ard) = body.artifact_retention_days {
+        if let Some(days) = ard
+            && days < 1
+        {
+            return Err(ApiError::BadRequest(
+                "artifact_retention_days must be >= 1 or null for forever".into(),
+            ));
+        }
+        project.artifact_retention_days = ard;
+    }
+    if let Some(rcc) = body.require_checks_on_close {
+        project.require_checks_on_close = if rcc { 1 } else { 0 };
+    }
     if let Some(arch) = body.archived {
         project.archived_at = if arch { Some(now_iso()) } else { None };
     }
@@ -458,7 +495,7 @@ pub async fn update_project(
     sqlx::query(concat!(
         "UPDATE projects SET name = ?, description = ?, icon = ?, color = ?, visibility = ?, ",
         "git_provider = ?, git_account_id = ?, repo_binding = ?, repo_url = ?, storage_mode = ?, git_ref = ?, ",
-        "enforce_transitions = ?, archived_at = ?, updated_at = ? WHERE id = ?"
+        "enforce_transitions = ?, artifact_retention_days = ?, require_checks_on_close = ?, archived_at = ?, updated_at = ? WHERE id = ?"
     ))
     .bind(&project.name)
     .bind(&project.description)
@@ -472,6 +509,8 @@ pub async fn update_project(
     .bind(&project.storage_mode)
     .bind(&project.git_ref)
     .bind(project.enforce_transitions)
+    .bind(project.artifact_retention_days)
+    .bind(project.require_checks_on_close)
     .bind(&project.archived_at)
     .bind(&project.updated_at)
     .bind(&project.id)

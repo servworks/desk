@@ -17,6 +17,8 @@ pub enum ApiError {
     BadRequest(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("gone: {0}")]
+    Gone(String),
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
     #[error("service unavailable: {0}")]
@@ -48,6 +50,7 @@ impl IntoResponse for ApiError {
             Self::NotFound(m) => (StatusCode::NOT_FOUND, "not_found", m),
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, "bad_request", m),
             Self::Conflict(m) => (StatusCode::CONFLICT, "conflict", m),
+            Self::Gone(m) => (StatusCode::GONE, "gone", m),
             Self::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", m),
             Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable", m),
             Self::Internal(err) => {

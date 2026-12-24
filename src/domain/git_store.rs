@@ -21,7 +21,8 @@ use uuid::Uuid;
 use crate::{
     config::IntegrationsConfig,
     db::models::{
-        CommentRow, Cycle, GitAccountRow, Label, Milestone, Project, TicketRow, WorkflowState,
+        Attachment, ChecklistItem, CommentRow, Cycle, GitAccountRow, Label, Milestone, Project,
+        TicketLink, TicketRow, VerificationCheck, WorkflowState,
     },
     domain::lexorank::rank_between,
     server::state::now_iso,
@@ -75,6 +76,22 @@ pub struct GitStateSummary {
     pub last_git_sync_error: Option<String>,
 }
 
+fn default_check_config_json() -> String {
+    "{}".to_owned()
+}
+
+fn default_check_required() -> bool {
+    true
+}
+
+fn default_check_status() -> String {
+    "pending".to_owned()
+}
+
+fn default_artifact_state() -> String {
+    "active".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GitTicketDoc {
     pub schema_version: u32,
@@ -92,11 +109,81 @@ struct GitTicketDoc {
     pub estimate_points: Option<f64>,
     pub start_date: Option<String>,
     pub due_at: Option<String>,
+    #[serde(default)]
+    pub parent_key: Option<String>,
+    #[serde(default)]
+    pub plan_key: Option<String>,
+    #[serde(default)]
+    pub plan_slug: Option<String>,
+    #[serde(default)]
+    pub plan_local_id: Option<String>,
+    #[serde(default)]
+    pub goal_text: Option<String>,
+    #[serde(default)]
+    pub wave_index: Option<i64>,
+    #[serde(default)]
+    pub target_files: Vec<String>,
+    #[serde(default)]
+    pub conflict_group: Option<String>,
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+    #[serde(default)]
+    pub close_reason: Option<String>,
+    #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub links: Vec<GitLinkDoc>,
+    #[serde(default)]
+    pub checklist: Vec<GitChecklistDoc>,
+    #[serde(default)]
+    pub checks: Vec<GitCheckDoc>,
+    #[serde(default)]
+    pub artifacts: Vec<GitArtifactPointerDoc>,
+    #[serde(default)]
     pub comments: Vec<GitCommentDoc>,
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GitLinkDoc {
+    pub kind: String,
+    pub target_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GitChecklistDoc {
+    pub text: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GitCheckDoc {
+    pub check_key: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default = "default_check_config_json")]
+    pub config_json: String,
+    #[serde(default = "default_check_required")]
+    pub required: bool,
+    #[serde(default = "default_check_status")]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GitArtifactPointerDoc {
+    pub id: String,
+    pub kind: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default = "default_artifact_state")]
+    pub state: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -453,6 +540,11 @@ pub async fn write_project_snapshot_to_git(
     .fetch_all(pool)
     .await?;
 
+    let key_by_id: BTreeMap<String, String> = tickets
+        .iter()
+        .map(|t| (t.id.clone(), t.key_text.clone()))
+        .collect();
+
     let mut ticket_entries: Vec<(String, String, String)> = Vec::with_capacity(tickets.len());
     for t in &tickets {
         let t_labels: Vec<(String,)> = sqlx::query_as(
@@ -466,8 +558,53 @@ pub async fn write_project_snapshot_to_git(
                 .bind(&t.id)
                 .fetch_all(pool)
                 .await?;
+        let raw_links: Vec<TicketLink> = sqlx::query_as(
+            "SELECT * FROM ticket_links WHERE source_ticket_id = ? ORDER BY kind ASC, target_ticket_id ASC",
+        )
+        .bind(&t.id)
+        .fetch_all(pool)
+        .await?;
+        let mut links: Vec<GitLinkDoc> = raw_links
+            .into_iter()
+            .filter_map(|l| {
+                key_by_id
+                    .get(&l.target_ticket_id)
+                    .map(|target_key| GitLinkDoc {
+                        kind: l.kind,
+                        target_key: target_key.clone(),
+                    })
+            })
+            .collect();
+        links.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.target_key.cmp(&b.target_key))
+        });
+        let checklist_rows: Vec<ChecklistItem> = sqlx::query_as(
+            "SELECT * FROM ticket_checklists WHERE ticket_id = ? ORDER BY position ASC, created_at ASC",
+        )
+        .bind(&t.id)
+        .fetch_all(pool)
+        .await?;
+        let check_rows: Vec<VerificationCheck> = sqlx::query_as(
+            "SELECT * FROM verification_checks WHERE ticket_id = ? ORDER BY check_key ASC",
+        )
+        .bind(&t.id)
+        .fetch_all(pool)
+        .await?;
+        let artifact_rows: Vec<Attachment> = sqlx::query_as(
+            "SELECT * FROM attachments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC",
+        )
+        .bind(&t.id)
+        .fetch_all(pool)
+        .await?;
+
+        let target_files: Vec<String> =
+            serde_json::from_str(&t.target_files_json).unwrap_or_default();
+        let acceptance: Vec<String> = serde_json::from_str(&t.acceptance_json).unwrap_or_default();
+
         let doc = GitTicketDoc {
-            schema_version: 1,
+            schema_version: 2,
             id: t.id.clone(),
             key_text: t.key_text.clone(),
             number: t.number,
@@ -485,7 +622,54 @@ pub async fn write_project_snapshot_to_git(
             estimate_points: t.estimate_points,
             start_date: t.start_date.clone(),
             due_at: t.due_at.clone(),
+            parent_key: t
+                .parent_id
+                .as_ref()
+                .and_then(|id| key_by_id.get(id))
+                .cloned(),
+            plan_key: t.plan_id.as_ref().and_then(|id| key_by_id.get(id)).cloned(),
+            plan_slug: t.plan_slug.clone(),
+            plan_local_id: t.plan_local_id.clone(),
+            goal_text: t.goal_text.clone(),
+            wave_index: t.wave_index,
+            target_files,
+            conflict_group: t.conflict_group.clone(),
+            acceptance,
+            close_reason: t.close_reason.clone(),
             labels: t_labels.into_iter().map(|(n,)| n).collect(),
+            links,
+            checklist: checklist_rows
+                .into_iter()
+                .map(|item| GitChecklistDoc {
+                    text: item.text,
+                    done: item.done != 0,
+                })
+                .collect(),
+            checks: check_rows
+                .into_iter()
+                .map(|c| GitCheckDoc {
+                    check_key: c.check_key,
+                    kind: c.kind,
+                    label: c.label,
+                    config_json: c.config_json,
+                    required: c.required != 0,
+                    status: c.status,
+                })
+                .collect(),
+            artifacts: artifact_rows
+                .into_iter()
+                .map(|a| GitArtifactPointerDoc {
+                    url: format!("/api/v1/artifacts/{}/download", a.id),
+                    id: a.id,
+                    kind: a.kind,
+                    filename: a.filename,
+                    content_type: a.content_type,
+                    size_bytes: a.size_bytes,
+                    sha256: a.sha256,
+                    pinned: a.pinned != 0,
+                    state: a.state,
+                })
+                .collect(),
             comments: comments
                 .into_iter()
                 .map(|c| GitCommentDoc {
@@ -678,7 +862,9 @@ async fn import_tickets_from_git_ref(
 
     let mut imported = 0usize;
     let mut max_num = project.next_issue_number.saturating_sub(1);
+    let mut imported_docs: Vec<(String, bool, GitTicketDoc)> = Vec::new();
 
+    // Pass 1: upsert tickets and comments.
     for path in listing
         .lines()
         .map(str::trim)
@@ -694,6 +880,10 @@ async fn import_tickets_from_git_ref(
             .find(|s| s.slug.eq_ignore_ascii_case(&doc.state_slug))
             .map(|s| s.id.clone())
             .unwrap_or_else(|| default_state_id.clone());
+        let target_files_json =
+            serde_json::to_string(&doc.target_files).unwrap_or_else(|_| "[]".into());
+        let acceptance_json =
+            serde_json::to_string(&doc.acceptance).unwrap_or_else(|_| "[]".into());
 
         let existing: Option<(String, String)> = sqlx::query_as(
             "SELECT id, updated_at FROM tickets WHERE project_id = ? AND (id = ? OR upper(key_text) = upper(?))",
@@ -705,28 +895,63 @@ async fn import_tickets_from_git_ref(
         .await?;
 
         if let Some((ex_id, ex_updated)) = existing {
-            if doc.updated_at > ex_updated {
-                sqlx::query(
-                    concat!(
-                        "UPDATE tickets SET title = ?, description_md = ?, state_id = ?, priority = ?, ",
-                        "assignee = ?, resolution = ?, estimate_points = ?, start_date = ?, due_at = ?, ",
-                        "updated_at = ?, completed_at = ? WHERE id = ?"
-                    ),
-                )
-                .bind(&doc.title)
-                .bind(&doc.description_md)
-                .bind(&state_id)
-                .bind(&doc.priority)
-                .bind(&doc.assignee)
-                .bind(&doc.resolution)
-                .bind(doc.estimate_points)
-                .bind(&doc.start_date)
-                .bind(&doc.due_at)
-                .bind(&doc.updated_at)
-                .bind(&doc.completed_at)
-                .bind(&ex_id)
-                .execute(pool)
-                .await?;
+            let is_newer = doc.updated_at > ex_updated;
+            if is_newer {
+                if doc.schema_version >= 2 {
+                    sqlx::query(
+                        concat!(
+                            "UPDATE tickets SET title = ?, description_md = ?, state_id = ?, priority = ?, ",
+                            "assignee = ?, resolution = ?, estimate_points = ?, start_date = ?, due_at = ?, ",
+                            "plan_slug = ?, plan_local_id = ?, goal_text = ?, wave_index = ?, ",
+                            "target_files_json = ?, conflict_group = ?, acceptance_json = ?, close_reason = ?, ",
+                            "updated_at = ?, completed_at = ? WHERE id = ?"
+                        ),
+                    )
+                    .bind(&doc.title)
+                    .bind(&doc.description_md)
+                    .bind(&state_id)
+                    .bind(&doc.priority)
+                    .bind(&doc.assignee)
+                    .bind(&doc.resolution)
+                    .bind(doc.estimate_points)
+                    .bind(&doc.start_date)
+                    .bind(&doc.due_at)
+                    .bind(&doc.plan_slug)
+                    .bind(&doc.plan_local_id)
+                    .bind(&doc.goal_text)
+                    .bind(doc.wave_index)
+                    .bind(&target_files_json)
+                    .bind(&doc.conflict_group)
+                    .bind(&acceptance_json)
+                    .bind(&doc.close_reason)
+                    .bind(&doc.updated_at)
+                    .bind(&doc.completed_at)
+                    .bind(&ex_id)
+                    .execute(pool)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        concat!(
+                            "UPDATE tickets SET title = ?, description_md = ?, state_id = ?, priority = ?, ",
+                            "assignee = ?, resolution = ?, estimate_points = ?, start_date = ?, due_at = ?, ",
+                            "updated_at = ?, completed_at = ? WHERE id = ?"
+                        ),
+                    )
+                    .bind(&doc.title)
+                    .bind(&doc.description_md)
+                    .bind(&state_id)
+                    .bind(&doc.priority)
+                    .bind(&doc.assignee)
+                    .bind(&doc.resolution)
+                    .bind(doc.estimate_points)
+                    .bind(&doc.start_date)
+                    .bind(&doc.due_at)
+                    .bind(&doc.updated_at)
+                    .bind(&doc.completed_at)
+                    .bind(&ex_id)
+                    .execute(pool)
+                    .await?;
+                }
                 imported += 1;
             }
             for c in &doc.comments {
@@ -742,6 +967,7 @@ async fn import_tickets_from_git_ref(
                 .execute(pool)
                 .await;
             }
+            imported_docs.push((ex_id, is_newer, doc));
         } else {
             let num = if doc.number > 0 {
                 doc.number
@@ -780,8 +1006,9 @@ async fn import_tickets_from_git_ref(
                 concat!(
                     "INSERT INTO tickets (id, project_id, project_key, number, key_text, kind, title, description_md, ",
                     "state_id, priority, assignee, reporter, resolution, estimate_points, start_date, due_at, ",
+                    "plan_slug, plan_local_id, goal_text, wave_index, target_files_json, conflict_group, acceptance_json, close_reason, ",
                     "board_rank, created_at, updated_at, completed_at) ",
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
             )
             .bind(&tid)
@@ -800,6 +1027,14 @@ async fn import_tickets_from_git_ref(
             .bind(doc.estimate_points)
             .bind(&doc.start_date)
             .bind(&doc.due_at)
+            .bind(&doc.plan_slug)
+            .bind(&doc.plan_local_id)
+            .bind(&doc.goal_text)
+            .bind(doc.wave_index)
+            .bind(&target_files_json)
+            .bind(&doc.conflict_group)
+            .bind(&acceptance_json)
+            .bind(&doc.close_reason)
             .bind(&rank)
             .bind(&doc.created_at)
             .bind(&doc.updated_at)
@@ -824,7 +1059,131 @@ async fn import_tickets_from_git_ref(
                 .execute(pool)
                 .await;
             }
+            imported_docs.push((tid, true, doc));
             imported += 1;
+        }
+    }
+
+    // Pass 2: resolve hierarchy, links, checklists, and verification checks.
+    if !imported_docs.is_empty() {
+        let all_keys: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, key_text FROM tickets WHERE project_id = ?")
+                .bind(&project.id)
+                .fetch_all(pool)
+                .await?;
+        let id_by_key: HashMap<String, String> = all_keys
+            .into_iter()
+            .map(|(id, k)| (k.to_ascii_uppercase(), id))
+            .collect();
+        let now = now_iso();
+
+        for (ticket_id, is_newer, doc) in &imported_docs {
+            if let Some(ref parent_key) = doc.parent_key
+                && let Some(parent_id) = id_by_key.get(&parent_key.to_ascii_uppercase())
+                && parent_id != ticket_id
+            {
+                let sql = if *is_newer {
+                    "UPDATE tickets SET parent_id = ? WHERE id = ?"
+                } else {
+                    "UPDATE tickets SET parent_id = ? WHERE id = ? AND parent_id IS NULL"
+                };
+                let _ = sqlx::query(sql)
+                    .bind(parent_id)
+                    .bind(ticket_id)
+                    .execute(pool)
+                    .await;
+            }
+            if let Some(ref plan_key) = doc.plan_key
+                && let Some(plan_id) = id_by_key.get(&plan_key.to_ascii_uppercase())
+                && plan_id != ticket_id
+            {
+                let sql = if *is_newer {
+                    "UPDATE tickets SET plan_id = ? WHERE id = ?"
+                } else {
+                    "UPDATE tickets SET plan_id = ? WHERE id = ? AND plan_id IS NULL"
+                };
+                let _ = sqlx::query(sql)
+                    .bind(plan_id)
+                    .bind(ticket_id)
+                    .execute(pool)
+                    .await;
+            }
+
+            for link in &doc.links {
+                if let Some(target_id) = id_by_key.get(&link.target_key.to_ascii_uppercase())
+                    && target_id != ticket_id
+                {
+                    let _ = sqlx::query(
+                        "INSERT OR IGNORE INTO ticket_links (id, source_ticket_id, target_ticket_id, kind, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(Uuid::now_v7().to_string())
+                    .bind(ticket_id)
+                    .bind(target_id)
+                    .bind(&link.kind)
+                    .bind("git-sync")
+                    .bind(&now)
+                    .execute(pool)
+                    .await;
+                }
+            }
+
+            if !doc.checklist.is_empty() {
+                let existing_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM ticket_checklists WHERE ticket_id = ?",
+                )
+                .bind(ticket_id)
+                .fetch_one(pool)
+                .await
+                .unwrap_or(0);
+                if existing_count == 0 {
+                    for (idx, item) in doc.checklist.iter().enumerate() {
+                        let _ = sqlx::query(
+                            "INSERT INTO ticket_checklists (id, ticket_id, text, done, position, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        )
+                        .bind(Uuid::now_v7().to_string())
+                        .bind(ticket_id)
+                        .bind(&item.text)
+                        .bind(if item.done { 1_i64 } else { 0_i64 })
+                        .bind(idx as i64)
+                        .bind(&now)
+                        .execute(pool)
+                        .await;
+                    }
+                }
+            }
+
+            for chk in &doc.checks {
+                let config_json = if chk.config_json.trim().is_empty() {
+                    "{}"
+                } else {
+                    chk.config_json.as_str()
+                };
+                let status = if chk.status.trim().is_empty() {
+                    "pending"
+                } else {
+                    chk.status.as_str()
+                };
+                let _ = sqlx::query(
+                    concat!(
+                        "INSERT OR IGNORE INTO verification_checks ",
+                        "(id, project_id, ticket_id, check_key, kind, label, config_json, required, status, created_at, updated_at) ",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                )
+                .bind(Uuid::now_v7().to_string())
+                .bind(&project.id)
+                .bind(ticket_id)
+                .bind(&chk.check_key)
+                .bind(&chk.kind)
+                .bind(&chk.label)
+                .bind(config_json)
+                .bind(if chk.required { 1_i64 } else { 0_i64 })
+                .bind(status)
+                .bind(&now)
+                .bind(&now)
+                .execute(pool)
+                .await;
+            }
         }
     }
 
@@ -1648,5 +2007,112 @@ mod tests {
             .as_deref(),
             Some("ssh://git@veco.bresilla.com:2222/servworks/desk.git")
         );
+    }
+
+    #[test]
+    fn git_ticket_doc_v1_backward_compat_and_v2_roundtrip() {
+        let v1_json = r#"{
+            "schema_version": 1,
+            "id": "01900000-0000-7000-8000-000000000001",
+            "key_text": "DESK-1",
+            "number": 1,
+            "kind": "task",
+            "title": "Legacy ticket",
+            "description_md": "Body",
+            "state_slug": "todo",
+            "priority": "medium",
+            "assignee": null,
+            "reporter": "alice",
+            "resolution": null,
+            "estimate_points": null,
+            "start_date": null,
+            "due_at": null,
+            "labels": ["core"],
+            "comments": [],
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "completed_at": null
+        }"#;
+        let v1: GitTicketDoc = serde_json::from_str(v1_json).unwrap();
+        assert_eq!(v1.schema_version, 1);
+        assert!(v1.parent_key.is_none());
+        assert!(v1.plan_key.is_none());
+        assert!(v1.target_files.is_empty());
+        assert!(v1.links.is_empty());
+        assert!(v1.checklist.is_empty());
+        assert!(v1.checks.is_empty());
+        assert!(v1.artifacts.is_empty());
+
+        let v2 = GitTicketDoc {
+            schema_version: 2,
+            id: "01900000-0000-7000-8000-000000000002".into(),
+            key_text: "DESK-2".into(),
+            number: 2,
+            kind: "task".into(),
+            title: "DAG task".into(),
+            description_md: "Details".into(),
+            state_slug: "in-progress".into(),
+            priority: "high".into(),
+            assignee: Some("bob".into()),
+            reporter: "alice".into(),
+            resolution: None,
+            estimate_points: Some(3.0),
+            start_date: None,
+            due_at: None,
+            parent_key: Some("DESK-1".into()),
+            plan_key: Some("DESK-10".into()),
+            plan_slug: Some("plan-alpha".into()),
+            plan_local_id: Some("t1".into()),
+            goal_text: Some("Ship v2".into()),
+            wave_index: Some(1),
+            target_files: vec!["desk/src/domain/git_store.rs".into()],
+            conflict_group: Some("git-sync".into()),
+            acceptance: vec!["Deserializes v1".into()],
+            close_reason: None,
+            labels: vec!["plans".into()],
+            links: vec![GitLinkDoc {
+                kind: "blocks".into(),
+                target_key: "DESK-3".into(),
+            }],
+            checklist: vec![GitChecklistDoc {
+                text: "Verify roundtrip".into(),
+                done: true,
+            }],
+            checks: vec![GitCheckDoc {
+                check_key: "unit".into(),
+                kind: "command".into(),
+                label: "Unit tests".into(),
+                config_json: r#"{"command":"cargo test"}"#.into(),
+                required: true,
+                status: "pass".into(),
+            }],
+            artifacts: vec![GitArtifactPointerDoc {
+                id: "art-1".into(),
+                kind: "walkthrough".into(),
+                filename: "walkthrough.md".into(),
+                content_type: "text/markdown".into(),
+                size_bytes: 512,
+                sha256: "abc123".into(),
+                pinned: true,
+                state: "active".into(),
+                url: "/api/v1/artifacts/art-1/download".into(),
+            }],
+            comments: vec![],
+            created_at: "2026-01-02T00:00:00Z".into(),
+            updated_at: "2026-01-02T01:00:00Z".into(),
+            completed_at: None,
+        };
+        let encoded = serde_json::to_string(&v2).unwrap();
+        assert!(!encoded.contains("claimed_by"));
+        assert!(!encoded.contains("claim_expires_at"));
+        let decoded: GitTicketDoc = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.schema_version, 2);
+        assert_eq!(decoded.parent_key.as_deref(), Some("DESK-1"));
+        assert_eq!(decoded.plan_key.as_deref(), Some("DESK-10"));
+        assert_eq!(decoded.links.len(), 1);
+        assert_eq!(decoded.checklist.len(), 1);
+        assert_eq!(decoded.checks.len(), 1);
+        assert_eq!(decoded.artifacts.len(), 1);
+        assert_eq!(decoded.artifacts[0].url, "/api/v1/artifacts/art-1/download");
     }
 }

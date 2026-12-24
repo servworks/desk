@@ -12,11 +12,26 @@ pub const VALID_CATEGORIES: &[&str] = &[
     "canceled",
 ];
 
-pub const VALID_KINDS: &[&str] = &["epic", "story", "task", "bug", "chore", "incident"];
+pub const VALID_KINDS: &[&str] = &["plan", "epic", "story", "task", "bug", "chore", "incident"];
 
 pub const VALID_PRIORITIES: &[&str] = &["urgent", "high", "medium", "low", "none"];
 
-pub const VALID_LINK_KINDS: &[&str] = &["blocks", "relates_to", "duplicates"];
+pub const VALID_LINK_KINDS: &[&str] = &["blocks", "relates_to", "duplicates", "discovered_from"];
+
+pub const VALID_ARTIFACT_KINDS: &[&str] = &[
+    "plan_spec",
+    "walkthrough",
+    "screenshot",
+    "log",
+    "diff",
+    "test_report",
+    "attachment",
+];
+
+pub const VALID_CHECK_KINDS: &[&str] =
+    &["command", "cast_ci", "artifact_present", "manual_approval"];
+
+pub const VALID_CHECK_STATUSES: &[&str] = &["pending", "running", "pass", "fail", "skipped"];
 
 pub const VALID_FIELD_TYPES: &[&str] = &[
     "text",
@@ -171,6 +186,37 @@ pub fn validate_field_type(ft: &str) -> Result<String> {
         "invalid custom field type {f:?}"
     );
     Ok(f)
+}
+
+pub fn validate_artifact_kind(kind: &str) -> Result<String> {
+    let k = kind.trim().to_ascii_lowercase();
+    ensure!(
+        VALID_ARTIFACT_KINDS.contains(&k.as_str()),
+        "invalid artifact kind {k:?}"
+    );
+    Ok(k)
+}
+
+pub fn artifact_kind_auto_pinned(kind: &str) -> bool {
+    matches!(kind, "plan_spec" | "walkthrough")
+}
+
+pub fn validate_check_kind(kind: &str) -> Result<String> {
+    let k = kind.trim().to_ascii_lowercase();
+    ensure!(
+        VALID_CHECK_KINDS.contains(&k.as_str()),
+        "invalid check kind {k:?}"
+    );
+    Ok(k)
+}
+
+pub fn validate_check_status(status: &str) -> Result<String> {
+    let s = status.trim().to_ascii_lowercase();
+    ensure!(
+        VALID_CHECK_STATUSES.contains(&s.as_str()),
+        "invalid check status {s:?}"
+    );
+    Ok(s)
 }
 
 /// Checks that assigning `new_parent_id` as parent of `ticket_id` creates no cycle.

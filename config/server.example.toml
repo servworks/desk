@@ -11,11 +11,11 @@ url = "sqlite:///var/lib/desk/desk.db?mode=rwc"
 local-dir = "/var/lib/desk/attachments"
 max-attachment-bytes = 26214400
 
-# Optional S3 / silo attachment storage (overrides local-dir when configured).
+# Optional S3 / silo artifact storage (falls back to local-dir when credentials are empty).
 # [storage.s3]
 # endpoint = "https://silo.bresilla.com"
-# bucket = "desk-attachments"
-# prefix = "attachments"
+# bucket = "desk-artifacts"
+# prefix = "artifacts"
 # access-key-file = "/run/credentials/desk.service/s3-access-key"
 # secret-key-file = "/run/credentials/desk.service/s3-secret-key"
 

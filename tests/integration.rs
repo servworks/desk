@@ -2818,3 +2818,994 @@ async fn legacy_audience_rotation_cascade_revoke_dominance_and_repo_edge_cases()
     assert_eq!(upd2["repo_binding"], "org/other");
     assert_eq!(upd2["repo_url"], "https://gitlab.com/org/other.git");
 }
+
+#[tokio::test]
+async fn deterministic_plan_waves_claims_checks_artifacts_and_git_v2() {
+    let h = TestHarness::new().await;
+
+    // Create bare Git remote and git-backed project for refs/desk/state v2 verification.
+    let remote_dir = h.tmp.path().join("plan-remote.git");
+    let init_out = std::process::Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote_dir)
+        .output()
+        .expect("git must be installed");
+    assert!(init_out.status.success());
+    let remote_url = format!("file://{}", remote_dir.display());
+
+    let (st, proj) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "key": "PLAN",
+                "name": "Plan Engine Test",
+                "git_provider": "git",
+                "repo_url": remote_url,
+                "storage_mode": "git"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "create project failed: {proj}");
+    assert_eq!(proj["artifact_retention_days"], 30);
+    assert_eq!(proj["require_checks_on_close"], 1);
+
+    // 1. Validate rejects invalid, cyclic, and same-wave overlapping plans.
+    let cyclic_toml = r#"
+schema_version = 1
+project = "PLAN"
+
+[plan]
+slug = "bad-cycle"
+title = "Cyclic Plan"
+goal = "Must be rejected"
+
+[[plan.checks]]
+id = "c1"
+kind = "command"
+label = "Check"
+command = "true"
+required = true
+
+[[tasks]]
+id = "a"
+title = "Task A"
+depends_on = ["b"]
+acceptance = ["ok"]
+
+[[tasks]]
+id = "b"
+title = "Task B"
+depends_on = ["a"]
+acceptance = ["ok"]
+"#;
+    let (st, rep) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/PLAN/plans/validate",
+            Some(json!({ "raw": cyclic_toml })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rep["ok"], false);
+    assert!(!rep["errors"].as_array().unwrap().is_empty());
+
+    let overlap_toml = r#"
+schema_version = 1
+project = "PLAN"
+
+[plan]
+slug = "bad-overlap"
+title = "Overlap Plan"
+goal = "Detect same-wave collision"
+
+[[plan.checks]]
+id = "c1"
+kind = "command"
+label = "Check"
+command = "true"
+required = true
+
+[[tasks]]
+id = "a"
+title = "Task A"
+target_files = ["src/shared.rs"]
+acceptance = ["ok"]
+
+[[tasks]]
+id = "b"
+title = "Task B"
+target_files = ["src/shared.rs"]
+acceptance = ["ok"]
+"#;
+    let (st, rep_ov) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/PLAN/plans/validate",
+            Some(json!({ "raw": overlap_toml })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rep_ov["ok"], false);
+
+    // Valid multi-wave plan TOML.
+    let valid_toml = r#"
+schema_version = 1
+project = "PLAN"
+
+[plan]
+slug = "agent-workflow"
+title = "Deterministic Agent Workflow"
+goal = "Ship multi-wave execution with verified checks and clean artifacts."
+spec_md = "Canonical technical specification."
+
+[[plan.checks]]
+id = "plan-walkthrough"
+kind = "artifact_present"
+artifact_kind = "walkthrough"
+label = "Pinned walkthrough attached"
+required = true
+
+[[plan.checks]]
+id = "plan-cast-ci"
+kind = "cast_ci"
+cast_repo = "servworks/plan-demo"
+cast_attr = "desk"
+label = "Cast CI green"
+required = true
+
+[[milestones]]
+id = "m1"
+name = "v0.4.0"
+target_date = "2027-01-15"
+
+[[epics]]
+id = "e1"
+title = "Core Execution"
+milestone = "m1"
+description = "Wave execution and checks."
+
+[[tasks]]
+id = "t1"
+epic = "e1"
+title = "Wave 1 Task A"
+kind = "task"
+priority = "high"
+depends_on = []
+target_files = ["src/a.rs"]
+acceptance = ["Unit test passes", "Walkthrough uploaded"]
+
+[[tasks.checks]]
+id = "unit-a"
+kind = "command"
+label = "Task A unit check"
+command = "echo ok"
+required = true
+
+[[tasks.checks]]
+id = "walk-a"
+kind = "artifact_present"
+artifact_kind = "walkthrough"
+label = "Task A walkthrough"
+required = true
+
+[[tasks]]
+id = "t2"
+epic = "e1"
+title = "Wave 1 Task B"
+kind = "task"
+priority = "medium"
+depends_on = []
+target_files = ["src/b.rs"]
+acceptance = ["Task B complete"]
+
+[[tasks]]
+id = "t3"
+epic = "e1"
+title = "Wave 2 Dependent Task"
+kind = "story"
+priority = "high"
+depends_on = ["t1"]
+target_files = ["src/c.rs"]
+acceptance = ["Runs after t1 closes"]
+"#;
+
+    let (st, val_ok) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/PLAN/plans/validate",
+            Some(json!({ "raw": valid_toml })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(val_ok["ok"], true, "validation errors: {val_ok}");
+    assert_eq!(val_ok["waves"].as_array().unwrap().len(), 2);
+    assert_eq!(val_ok["max_parallelism"], 2);
+
+    // 2. Dry-run apply, real apply, then idempotent re-apply (0 duplicates), plus auto-pinned plan_spec.
+    let (st, dry) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/PLAN/plans/apply",
+            Some(json!({ "raw": valid_toml, "dry_run": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["diff"]["plan_action"], "create");
+    assert_eq!(dry["diff"]["tasks_created"], 3);
+
+    let (st, applied) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/PLAN/plans/apply",
+            Some(json!({ "raw": valid_toml, "dry_run": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "apply failed: {applied}");
+    let plan_key = applied["plan_key"].as_str().unwrap().to_owned();
+    let t1_key = applied["tickets"]["t1"].as_str().unwrap().to_owned();
+    let t2_key = applied["tickets"]["t2"].as_str().unwrap().to_owned();
+    let t3_key = applied["tickets"]["t3"].as_str().unwrap().to_owned();
+    assert_eq!(applied["diff"]["tasks_created"], 3);
+    assert_eq!(applied["diff"]["tasks_updated"], 0);
+
+    // Idempotent re-apply creates 0 duplicates.
+    let (st, reapplied) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/PLAN/plans/apply",
+            Some(json!({ "raw": valid_toml, "dry_run": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reapplied["plan_key"], plan_key);
+    assert_eq!(reapplied["diff"]["plan_action"], "update");
+    assert_eq!(reapplied["diff"]["tasks_created"], 0);
+    assert_eq!(reapplied["diff"]["tasks_updated"], 3);
+    assert_eq!(reapplied["diff"]["epics_created"], 0);
+    assert_eq!(reapplied["diff"]["milestones_created"], 0);
+
+    // Verify auto-pinned plan_spec artifact attached on Plan.
+    let (st, plan_atts) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/plans/{plan_key}/artifacts"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let plan_spec_att = plan_atts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "plan_spec")
+        .expect("plan_spec artifact must be attached");
+    assert_eq!(plan_spec_att["pinned"], 1);
+    assert!(plan_spec_att["expires_at"].is_null());
+
+    // 3. Frontier (/ready and /blocked) and DQL extensions.
+    let (st, ready) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/PLAN/ready?plan={plan_key}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let ready_keys: Vec<&str> = ready
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["ticket"]["key_text"].as_str())
+        .collect();
+    assert_eq!(ready_keys, vec![t1_key.as_str(), t2_key.as_str()]);
+
+    let (st, blocked) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/PLAN/blocked?plan={plan_key}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let blocked_arr = blocked.as_array().unwrap();
+    assert_eq!(blocked_arr.len(), 1);
+    assert_eq!(blocked_arr[0]["ticket"]["key_text"], t3_key);
+    assert_eq!(blocked_arr[0]["blockers"][0]["key"], t1_key);
+
+    // DQL: is:ready, is:blocked, plan:<KEY>, wave:1.
+    let (st, dql_ready) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/tickets?project=PLAN&q=is:ready%20plan:{plan_key}%20wave:1"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let dql_ready_keys: Vec<&str> = dql_ready
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["key_text"].as_str())
+        .collect();
+    assert_eq!(dql_ready_keys.len(), 2);
+    assert!(dql_ready_keys.contains(&t1_key.as_str()));
+    assert!(dql_ready_keys.contains(&t2_key.as_str()));
+
+    let (st, dql_blocked) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/tickets?project=PLAN&q=is:blocked%20plan:{plan_key}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dql_blocked.as_array().unwrap().len(), 1);
+    assert_eq!(dql_blocked[0]["key_text"], t3_key);
+
+    // 4. Atomic claim (200 for agent-1, 409 Conflict for agent-2), heartbeat, release.
+    let (st, claim1) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t1_key}/claim"),
+            Some(json!({ "agent_id": "agent-1", "branch": "feat/t1", "ttl_seconds": 600 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "claim1 failed: {claim1}");
+    assert_eq!(claim1["ticket"]["claim_agent_id"], "agent-1");
+    assert_eq!(claim1["ticket"]["claim_branch"], "feat/t1");
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t1_key}/claim"),
+            Some(json!({ "agent_id": "agent-2", "ttl_seconds": 600 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, hb) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t1_key}/heartbeat"),
+            Some(json!({ "agent_id": "agent-1", "ttl_seconds": 1200 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hb["claim_agent_id"], "agent-1");
+
+    // Non-owner cannot release without force.
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t1_key}/release"),
+            Some(json!({ "agent_id": "agent-2", "force": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, rel) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t1_key}/release"),
+            Some(json!({ "agent_id": "agent-1", "force": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rel["released"], true);
+
+    // Re-claim t1 so we also verify leases are excluded from git v2 export.
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t2_key}/claim"),
+            Some(json!({ "agent_id": "agent-2", "branch": "feat/t2", "ttl_seconds": 600 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. Strict close gate: 409 Conflict while required checks are pending.
+    let (st, close_err) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t1_key}/close"),
+            Some(json!({ "reason": "trying too early" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected 409: {close_err}");
+
+    // Helper for multipart artifact uploads with extra form fields.
+    let upload_artifact = |ticket_key: String,
+                           filename: String,
+                           bytes: Vec<u8>,
+                           fields: Vec<(&'static str, String)>| {
+        let app = h.app.clone();
+        let tok = h.admin_token.clone();
+        async move {
+            let boundary = "test-art-boundary-999";
+            let mut body = Vec::new();
+            for (k, v) in fields {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: text/plain\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&bytes);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/tickets/{ticket_key}/attachments"))
+                .header("authorization", format!("Bearer {tok}"))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let raw = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: Value = serde_json::from_slice(&raw)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()));
+            (status, val)
+        }
+    };
+
+    // Upload a `log` artifact with ttl_days=1 and report `unit-a` check as pass.
+    let (st, log_att) = upload_artifact(
+        t1_key.clone(),
+        "unit-a.log".into(),
+        b"all unit tests passed\n".to_vec(),
+        vec![("kind", "log".into()), ("ttl_days", "1".into())],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "log upload failed: {log_att}");
+    let log_att_id = log_att["id"].as_str().unwrap().to_owned();
+    assert_eq!(log_att["kind"], "log");
+    assert_eq!(log_att["pinned"], 0);
+    assert!(log_att["expires_at"].is_string());
+
+    let (st, rep_chk) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t1_key}/checks/unit-a/report"),
+            Some(json!({
+                "status": "pass",
+                "summary": "exit=0",
+                "artifact_id": log_att_id,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rep_chk["status"], "pass");
+
+    // Still 409 because `walk-a` (artifact_present: walkthrough) is still pending!
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t1_key}/close"),
+            Some(json!({ "reason": "missing walkthrough" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Upload `walkthrough` artifact -> auto-pinned AND auto-passes both `walk-a` and `plan-walkthrough`!
+    let (st, walk_att) = upload_artifact(
+        t1_key.clone(),
+        "walkthrough.md".into(),
+        b"# Walkthrough\nVerified end-to-end.\n".to_vec(),
+        vec![("kind", "walkthrough".into())],
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "walkthrough upload failed: {walk_att}"
+    );
+    let walk_att_id = walk_att["id"].as_str().unwrap().to_owned();
+    assert_eq!(walk_att["kind"], "walkthrough");
+    assert_eq!(walk_att["pinned"], 1);
+    assert!(walk_att["expires_at"].is_null());
+
+    // Now closing t1 succeeds and returns Wave 2 ticket t3 in `unlocked_ready`!
+    let (st, closed) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t1_key}/close"),
+            Some(json!({ "reason": "verified and complete", "resolution": "done" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "close failed: {closed}");
+    assert_eq!(closed["ticket"]["state_category"], "completed");
+    let unlocked_keys: Vec<&str> = closed["unlocked_ready"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u["key_text"].as_str())
+        .collect();
+    assert_eq!(unlocked_keys, vec![t3_key.as_str()]);
+
+    // 6. Cast webhook auto-updates `cast_ci` check (`plan-cast-ci`) to `pass`.
+    let cast_payload = serde_json::to_vec(&json!({
+        "event": "run.succeeded",
+        "repo": "servworks/plan-demo",
+        "attr": "desk",
+        "status": "succeeded",
+        "run_id": "cast-run-77",
+        "url": "https://cast.example/runs/77"
+    }))
+    .unwrap();
+    let cast_sig = sign_hmac(&h.cast_secret, &cast_payload);
+    let mut cast_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/webhooks/cast")
+        .header("content-type", "application/json")
+        .header("x-cast-signature-256", cast_sig)
+        .body(Body::from(cast_payload))
+        .unwrap();
+    cast_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let cast_resp = h.app.clone().oneshot(cast_req).await.unwrap();
+    assert_eq!(cast_resp.status(), StatusCode::OK);
+
+    let (st, plan_checks) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/tickets/{plan_key}/checks"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let cast_chk = plan_checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check_key"] == "plan-cast-ci")
+        .unwrap();
+    assert_eq!(cast_chk["status"], "pass");
+    let walk_chk = plan_checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check_key"] == "plan-walkthrough")
+        .unwrap();
+    assert_eq!(walk_chk["status"], "pass");
+
+    // 7. Artifact TTL expiration + sweep -> 410 Gone tombstone for log, 200 OK for pinned walkthrough.
+    sqlx::query("UPDATE attachments SET expires_at = '2020-01-01T00:00:00Z' WHERE id = ?")
+        .bind(&log_att_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    let (st, sweep) = h
+        .req(Method::POST, "/api/v1/admin/artifacts/sweep", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "sweep failed: {sweep}");
+    assert_eq!(sweep["marked_expired"], 1);
+    assert_eq!(sweep["deleted_blobs"], 1);
+
+    // Expired log returns 410 Gone tombstone JSON.
+    let (st, tombstone) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/tickets/{t1_key}/attachments/{log_att_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::GONE, "expected 410 Gone: {tombstone}");
+    assert_eq!(tombstone["status"], "expired");
+    assert_eq!(tombstone["filename"], "unit-a.log");
+    assert!(tombstone["sha256"].is_string());
+
+    // Pinned walkthrough remains 200 OK.
+    let (st, walk_bytes) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/artifacts/{walk_att_id}/download"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        walk_bytes
+            .as_str()
+            .unwrap()
+            .contains("Verified end-to-end.")
+    );
+
+    // Verify refs/desk/state v2 snapshot has links, checks, lightweight artifact pointers, ZERO binary blobs, ZERO lease fields.
+    let (st, sync_res) = h
+        .req(Method::POST, "/api/v1/projects/PLAN/git-sync", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "git-sync failed: {sync_res}");
+    assert_eq!(sync_res["pushed"], true);
+
+    let ls_tree = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&remote_dir)
+        .args(["ls-tree", "-r", "--name-only", "refs/desk/state"])
+        .output()
+        .unwrap();
+    assert!(ls_tree.status.success());
+    let tree_files: Vec<String> = String::from_utf8_lossy(&ls_tree.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        tree_files.iter().all(|f| f.ends_with(".json")),
+        "refs/desk/state must contain only JSON metadata (no binary blobs): {tree_files:?}"
+    );
+
+    let show_t1 = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&remote_dir)
+        .args(["show", &format!("refs/desk/state:tickets/{t1_key}.json")])
+        .output()
+        .unwrap();
+    assert!(show_t1.status.success());
+    let t1_doc: Value = serde_json::from_slice(&show_t1.stdout).unwrap();
+    assert_eq!(t1_doc["schema_version"], 2);
+    assert!(
+        t1_doc["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["kind"] == "blocks" && l["target_key"] == t3_key),
+        "t1 git doc missing blocks link: {t1_doc}"
+    );
+    assert!(
+        t1_doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check_key"] == "unit-a" && c["status"] == "pass"),
+        "t1 git doc missing check: {t1_doc}"
+    );
+    let art_ptrs = t1_doc["artifacts"].as_array().unwrap();
+    let walk_ptr = art_ptrs
+        .iter()
+        .find(|a| a["id"] == walk_att_id)
+        .expect("t1 git doc missing walkthrough pointer");
+    assert!(walk_ptr["sha256"].is_string());
+    assert!(walk_ptr["url"].as_str().unwrap().contains(&walk_att_id));
+    assert!(walk_ptr.get("bytes").is_none());
+
+    // Claimed ticket t2 must NOT export lease fields into refs/desk/state.
+    let show_t2 = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&remote_dir)
+        .args(["show", &format!("refs/desk/state:tickets/{t2_key}.json")])
+        .output()
+        .unwrap();
+    assert!(show_t2.status.success());
+    let t2_doc: Value = serde_json::from_slice(&show_t2.stdout).unwrap();
+    assert!(t2_doc.get("claimed_by").is_none());
+    assert!(t2_doc.get("claim_agent_id").is_none());
+    assert!(t2_doc.get("claim_expires_at").is_none());
+}
+
+#[tokio::test]
+async fn audit_regressions_dep_reversal_close_gate_plan_slug_and_rbac() {
+    let h = TestHarness::new().await;
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "key": "AUD",
+                "name": "Audit Regressions",
+                "git_provider": "git",
+                "repo_binding": "acme/aud"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 1. Plan apply with t2 depending on t1, then re-apply reversing to t1 depending on t2.
+    let plan_v1 = r#"
+schema_version = 1
+project = "AUD"
+
+[plan]
+slug = "dep-rev-plan"
+title = "Dependency Reversal Plan"
+goal = "Verify reversing internal dependencies succeeds."
+
+[[plan.checks]]
+id = "goal-ok"
+kind = "command"
+label = "Goal check"
+command = "true"
+required = true
+
+[[tasks]]
+id = "t1"
+title = "First task"
+depends_on = []
+target_files = ["src/one.rs"]
+acceptance = ["done"]
+
+[[tasks.checks]]
+id = "req-cmd"
+kind = "command"
+label = "Required command"
+command = "true"
+required = true
+
+[[tasks]]
+id = "t2"
+title = "Second task"
+depends_on = ["t1"]
+target_files = ["src/two.rs"]
+acceptance = ["done"]
+"#;
+
+    let (st, applied_v1) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/AUD/plans/apply",
+            Some(json!({ "raw": plan_v1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "apply v1 failed: {applied_v1}");
+    let t1_key = applied_v1["tickets"]["t1"].as_str().unwrap().to_owned();
+    let t2_key = applied_v1["tickets"]["t2"].as_str().unwrap().to_owned();
+
+    let plan_v2 = r#"
+schema_version = 1
+project = "AUD"
+
+[plan]
+slug = "dep-rev-plan"
+title = "Dependency Reversal Plan"
+goal = "Verify reversing internal dependencies succeeds."
+
+[[plan.checks]]
+id = "goal-ok"
+kind = "command"
+label = "Goal check"
+command = "true"
+required = true
+
+[[tasks]]
+id = "t1"
+title = "First task"
+depends_on = ["t2"]
+target_files = ["src/one.rs"]
+acceptance = ["done"]
+
+[[tasks.checks]]
+id = "req-cmd"
+kind = "command"
+label = "Required command"
+command = "true"
+required = true
+
+[[tasks]]
+id = "t2"
+title = "Second task"
+depends_on = []
+target_files = ["src/two.rs"]
+acceptance = ["done"]
+"#;
+
+    let (st, applied_v2) = h
+        .req(
+            Method::POST,
+            "/api/v1/projects/AUD/plans/apply",
+            Some(json!({ "raw": plan_v2 })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "reversing plan dependency failed: {applied_v2}"
+    );
+    let (st, t1_links) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/tickets/{t1_key}/links"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let links_arr = t1_links.as_array().unwrap();
+    assert!(
+        links_arr.iter().any(|l| l["direction"] == "incoming"
+            && l["kind"] == "blocked_by"
+            && l["peer_key"] == t2_key),
+        "expected t1 to be blocked_by t2 after reversal: {t1_links}"
+    );
+    assert!(
+        !links_arr.iter().any(|l| l["direction"] == "outgoing"
+            && l["kind"] == "blocks"
+            && l["peer_key"] == t2_key),
+        "stale t1 blocks t2 edge should have been removed: {t1_links}"
+    );
+
+    // 2. PATCH, move, and bulk to 'done' are blocked (409) by pending required check on t1.
+    let (st, patch_err) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/v1/tickets/{t1_key}"),
+            Some(json!({ "state": "done" })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "PATCH to done must fail while required check is pending: {patch_err}"
+    );
+
+    let (st, move_err) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t1_key}/move"),
+            Some(json!({ "state": "done" })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "move to done must fail while required check is pending: {move_err}"
+    );
+
+    let (st, bulk_err) = h
+        .req(
+            Method::POST,
+            "/api/v1/tickets/bulk",
+            Some(json!({ "tickets": [&t1_key], "state": "done" })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "bulk update to done must fail while required check is pending: {bulk_err}"
+    );
+
+    // 3. POST /api/v1/plans/{slug}/artifacts works by plan slug and rejects non-plan ticket keys.
+    let multipart_post = |uri: String, filename: &str, bytes: &[u8]| {
+        let app = h.app.clone();
+        let tok = h.admin_token.clone();
+        let boundary = "plan-slug-boundary-123";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\nwalkthrough\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+                 Content-Type: text/markdown\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        async move {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("authorization", format!("Bearer {tok}"))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let raw = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: Value = serde_json::from_slice(&raw)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()));
+            (status, val)
+        }
+    };
+
+    let (st, plan_art) = multipart_post(
+        "/api/v1/plans/dep-rev-plan/artifacts".into(),
+        "slug-walkthrough.md",
+        b"# Uploaded by slug\n",
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "plan slug upload failed: {plan_art}"
+    );
+    assert_eq!(plan_art["kind"], "walkthrough");
+
+    let (st, slug_list) = h
+        .req(Method::GET, "/api/v1/plans/dep-rev-plan/artifacts", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        slug_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == plan_art["id"])
+    );
+
+    let (st, _) = multipart_post(
+        format!("/api/v1/plans/{t1_key}/artifacts"),
+        "wrong-kind.md",
+        b"not a plan",
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Non-admin cannot force-release another user's active claim, and claiming completed ticket returns 409.
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t2_key}/claim"),
+            Some(json!({ "agent_id": "admin-agent", "branch": "feat/admin", "ttl_seconds": 600 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, bob_tok_res) = h
+        .req(
+            Method::POST,
+            "/api/v1/tokens",
+            Some(json!({
+                "sub": "bob",
+                "name": "bob-writer",
+                "ttl_seconds": 600,
+                "claims": {
+                    "admin": false,
+                    "desk": {
+                        "projects": {
+                            "AUD": { "read": true, "triage": true, "write": true, "admin": false }
+                        }
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let bob_tok = bob_tok_res["token"].as_str().unwrap().to_owned();
+
+    let (st, _) = h
+        .req_with_headers(
+            Method::POST,
+            &format!("/api/v1/tickets/{t2_key}/release"),
+            &[("authorization", &format!("Bearer {bob_tok}"))],
+            Some(json!({ "force": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t2_key}/close"),
+            Some(json!({ "reason": "done" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/tickets/{t2_key}/claim"),
+            Some(json!({ "agent_id": "late-agent" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}

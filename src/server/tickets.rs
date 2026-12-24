@@ -6,10 +6,8 @@ use std::{
 
 use axum::{
     Json,
-    body::Body,
-    extract::{ConnectInfo, Multipart, Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
-    response::Response,
+    extract::{ConnectInfo, Path, Query, State},
+    http::{HeaderMap, StatusCode},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,7 +18,8 @@ use crate::{
     db::models::{
         ActivityEntry, Attachment, ChecklistItem, CommentRow, CommentView, Component, CustomField,
         CustomFieldValue, DevLink, Label, ReactionSummary, TicketLinkView, TicketRow,
-        TicketSummary, TicketTemplate, TicketVersionView, WorkflowState, Worklog,
+        TicketSummary, TicketTemplate, TicketVersionView, VerificationCheck, WorkflowState,
+        Worklog,
     },
     domain::{
         automation::{AutomationContext, evaluate_rules},
@@ -596,6 +595,20 @@ pub async fn create_ticket(
         assignee,
         reporter: principal.sub.clone(),
         parent_id,
+        plan_id: None,
+        plan_slug: None,
+        plan_local_id: None,
+        goal_text: None,
+        wave_index: None,
+        target_files_json: "[]".into(),
+        conflict_group: None,
+        acceptance_json: "[]".into(),
+        close_reason: None,
+        claimed_by: None,
+        claim_agent_id: None,
+        claim_branch: None,
+        claimed_at: None,
+        claim_expires_at: None,
         cycle_id: body.cycle_id.filter(|s| !s.trim().is_empty()),
         milestone_id: body.milestone_id.filter(|s| !s.trim().is_empty()),
         estimate_points: body.estimate_points,
@@ -920,6 +933,14 @@ async fn load_ticket_detail(state: &AppState, ticket: TicketRow) -> ApiResult<Va
         )
         .collect();
     let custom_values = load_custom_values(state, &ticket.id).await?;
+    let _ =
+        crate::server::checks::evaluate_artifact_checks_for_ticket(&state.pool, &ticket.id).await;
+    let checks: Vec<VerificationCheck> = sqlx::query_as(
+        "SELECT * FROM verification_checks WHERE ticket_id = ? ORDER BY created_at ASC",
+    )
+    .bind(&ticket.id)
+    .fetch_all(&state.pool)
+    .await?;
     let activity: Vec<ActivityEntry> = sqlx::query_as(
         "SELECT * FROM activity_log WHERE ticket_id = ? ORDER BY created_at DESC LIMIT 80",
     )
@@ -932,6 +953,7 @@ async fn load_ticket_detail(state: &AppState, ticket: TicketRow) -> ApiResult<Va
         "parent": parent,
         "subtasks": subtask_summaries,
         "checklist": checklist,
+        "checks": checks,
         "comments": comments,
         "links": links,
         "attachments": attachments,
@@ -1231,6 +1253,12 @@ pub async fn update_ticket(
             ticket.resolution.as_deref(),
         )
         .await?;
+        if to_ws.category == "completed"
+            && from_ws.category != "completed"
+            && project.require_checks_on_close != 0
+        {
+            crate::server::checks::ensure_required_checks_passed(&state.pool, &ticket.id).await?;
+        }
         if let Some(res) = post.set_resolution {
             ticket.resolution = res;
         }
@@ -1613,6 +1641,12 @@ pub async fn move_ticket(
         body.resolution.as_deref(),
     )
     .await?;
+    if ws.category == "completed"
+        && from_ws.category != "completed"
+        && project.require_checks_on_close != 0
+    {
+        crate::server::checks::ensure_required_checks_passed(&state.pool, &ticket.id).await?;
+    }
 
     if let Some(res) = body.resolution.filter(|s| !s.trim().is_empty()) {
         ticket.resolution = Some(res);
@@ -1787,6 +1821,9 @@ pub async fn bulk_update_tickets(
     for key in &body.tickets {
         let ticket = resolve_ticket(&state, key).await?;
         principal.require_project_write(&ticket.project_key)?;
+        if !principal.can_view_ticket(&state.pool, &ticket).await {
+            return Err(ApiError::Forbidden("ticket is restricted".into()));
+        }
         let project = resolve_project(&state, &ticket.project_id).await?;
         require_bound_repo(&project)?;
         if let Some(ref s) = body.state {
@@ -1796,6 +1833,13 @@ pub async fn bulk_update_tickets(
                     .fetch_one(&state.pool)
                     .await?;
             let ws = resolve_state_for_project(&state, &ticket.project_id, Some(s)).await?;
+            if ws.category == "completed"
+                && from_ws.category != "completed"
+                && project.require_checks_on_close != 0
+            {
+                crate::server::checks::ensure_required_checks_passed(&state.pool, &ticket.id)
+                    .await?;
+            }
             let comp = if ws.category == "completed" {
                 Some(now.clone())
             } else {
@@ -2808,167 +2852,6 @@ pub async fn delete_dev_link(
     Ok(Json(json!({ "deleted": link_id })))
 }
 
-// --- Attachments (local FS or silo S3) ---
-
-pub async fn list_attachments(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Path(key): Path<String>,
-) -> ApiResult<Json<Vec<Attachment>>> {
-    let principal = state.authenticate(&headers, Some(peer)).await?;
-    let ticket = resolve_ticket(&state, &key).await?;
-    principal.require_project_read(&ticket.project_key)?;
-    let rows =
-        sqlx::query_as("SELECT * FROM attachments WHERE ticket_id = ? ORDER BY created_at DESC")
-            .bind(&ticket.id)
-            .fetch_all(&state.pool)
-            .await?;
-    Ok(Json(rows))
-}
-
-pub async fn upload_attachment(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Path(key): Path<String>,
-    mut multipart: Multipart,
-) -> ApiResult<(StatusCode, Json<Attachment>)> {
-    let principal = state.authenticate(&headers, Some(peer)).await?;
-    let ticket = resolve_ticket(&state, &key).await?;
-    principal.require_project_write(&ticket.project_key)?;
-    let project = resolve_project(&state, &ticket.project_id).await?;
-    require_bound_repo(&project)?;
-
-    let max_bytes = state.config.storage.max_attachment_bytes;
-    let mut file_name = "attachment.bin".to_owned();
-    let mut content_type = "application/octet-stream".to_owned();
-    let mut payload: Option<Vec<u8>> = None;
-
-    if let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("invalid multipart form: {e}")))?
-    {
-        if let Some(name) = field.file_name()
-            && !name.trim().is_empty()
-        {
-            file_name = name
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or("attachment.bin")
-                .to_owned();
-        }
-        if let Some(ct) = field.content_type() {
-            content_type = ct.to_owned();
-        }
-        let bytes = field
-            .bytes()
-            .await
-            .map_err(|e| ApiError::BadRequest(format!("reading multipart field: {e}")))?;
-        if bytes.len() > max_bytes {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "attachment exceeds limit of {max_bytes} bytes"
-            )));
-        }
-        payload = Some(bytes.to_vec());
-    }
-
-    let data = payload.ok_or_else(|| ApiError::BadRequest("missing file field".into()))?;
-    let stored = state.store.put(&data, &content_type).await?;
-    let att = Attachment {
-        id: Uuid::now_v7().to_string(),
-        ticket_id: ticket.id.clone(),
-        filename: file_name,
-        content_type,
-        size_bytes: stored.size_bytes,
-        sha256: stored.sha256,
-        storage_backend: stored.backend.to_owned(),
-        storage_key: stored.storage_key,
-        uploaded_by: principal.sub.clone(),
-        created_at: now_iso(),
-    };
-    sqlx::query(concat!(
-        "INSERT INTO attachments (id, ticket_id, filename, content_type, size_bytes, sha256, storage_backend, storage_key, uploaded_by, created_at) ",
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ))
-    .bind(&att.id)
-    .bind(&att.ticket_id)
-    .bind(&att.filename)
-    .bind(&att.content_type)
-    .bind(att.size_bytes)
-    .bind(&att.sha256)
-    .bind(&att.storage_backend)
-    .bind(&att.storage_key)
-    .bind(&att.uploaded_by)
-    .bind(&att.created_at)
-    .execute(&state.pool)
-    .await?;
-
-    Ok((StatusCode::CREATED, Json(att)))
-}
-
-pub async fn download_attachment(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Path((key, att_id)): Path<(String, String)>,
-) -> ApiResult<Response> {
-    let principal = state.authenticate(&headers, Some(peer)).await?;
-    let ticket = resolve_ticket(&state, &key).await?;
-    principal.require_project_read(&ticket.project_key)?;
-    let att: Attachment =
-        sqlx::query_as("SELECT * FROM attachments WHERE id = ? AND ticket_id = ?")
-            .bind(&att_id)
-            .bind(&ticket.id)
-            .fetch_optional(&state.pool)
-            .await?
-            .ok_or_else(|| ApiError::NotFound("attachment not found".into()))?;
-    let bytes = state.store.get(&att.storage_key).await?;
-    let safe_name = att.filename.replace(['"', '\r', '\n'], "_");
-    let resp = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, att.content_type)
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("inline; filename=\"{safe_name}\""),
-        )
-        .body(Body::from(bytes))
-        .map_err(|e| ApiError::Internal(e.into()))?;
-    Ok(resp)
-}
-
-pub async fn delete_attachment(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Path((key, att_id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
-    let principal = state.authenticate(&headers, Some(peer)).await?;
-    let ticket = resolve_ticket(&state, &key).await?;
-    principal.require_project_write(&ticket.project_key)?;
-    let att: Attachment =
-        sqlx::query_as("SELECT * FROM attachments WHERE id = ? AND ticket_id = ?")
-            .bind(&att_id)
-            .bind(&ticket.id)
-            .fetch_optional(&state.pool)
-            .await?
-            .ok_or_else(|| ApiError::NotFound("attachment not found".into()))?;
-    sqlx::query("DELETE FROM attachments WHERE id = ?")
-        .bind(&att.id)
-        .execute(&state.pool)
-        .await?;
-    let remaining: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE storage_key = ?")
-            .bind(&att.storage_key)
-            .fetch_one(&state.pool)
-            .await?;
-    if remaining == 0 {
-        let _ = state.store.delete(&att.storage_key).await;
-    }
-    Ok(Json(json!({ "deleted": att.id })))
-}
-
 // --- Worklogs & activity ---
 
 pub async fn list_worklogs(
@@ -3137,4 +3020,731 @@ pub async fn list_activity(
     .fetch_all(&state.pool)
     .await?;
     Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct FrontierQuery {
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub wave: Option<i64>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default = "default_frontier_limit")]
+    pub limit: i64,
+}
+
+fn default_frontier_limit() -> i64 {
+    100
+}
+
+pub async fn ready_tickets(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Query(q): Query<FrontierQuery>,
+) -> ApiResult<Json<Vec<Value>>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_read(&project.key)?;
+
+    let now = now_iso();
+    let plan_filter_id = if let Some(ref p) = q.plan
+        && !p.trim().is_empty()
+    {
+        let plan_ticket = crate::server::plans::resolve_plan_ticket(&state, p).await?;
+        if !principal.can_view_ticket(&state.pool, &plan_ticket).await {
+            return Err(ApiError::Forbidden("ticket is restricted".into()));
+        }
+        Some(plan_ticket.id)
+    } else {
+        None
+    };
+
+    let mut qb: QueryBuilder<'_, sqlx::Sqlite> = QueryBuilder::new(concat!(
+        "SELECT t.* FROM tickets t ",
+        "JOIN workflow_states ws ON ws.id = t.state_id ",
+        "WHERE t.project_id = "
+    ));
+    qb.push_bind(project.id.clone());
+    qb.push(" AND t.archived_at IS NULL AND t.kind NOT IN ('plan', 'epic') ");
+    qb.push("AND ws.category IN ('backlog', 'unstarted') ");
+    qb.push("AND (t.claim_expires_at IS NULL OR t.claim_expires_at <= ");
+    qb.push_bind(now);
+    qb.push(") ");
+    qb.push(concat!(
+        "AND NOT EXISTS (",
+        "SELECT 1 FROM ticket_links tl ",
+        "JOIN tickets bt ON bt.id = tl.source_ticket_id ",
+        "JOIN workflow_states bws ON bws.id = bt.state_id ",
+        "WHERE tl.target_ticket_id = t.id AND tl.kind = 'blocks' ",
+        "AND bt.archived_at IS NULL AND bws.category NOT IN ('completed', 'canceled')",
+        ") "
+    ));
+    if let Some(pid) = plan_filter_id {
+        qb.push("AND t.plan_id = ");
+        qb.push_bind(pid);
+        qb.push(" ");
+    }
+    if let Some(w) = q.wave {
+        qb.push("AND t.wave_index = ");
+        qb.push_bind(w);
+        qb.push(" ");
+    }
+    if let Some(ref k) = q.kind
+        && !k.trim().is_empty()
+    {
+        qb.push("AND lower(t.kind) = ");
+        qb.push_bind(k.trim().to_ascii_lowercase());
+        qb.push(" ");
+    }
+    if let Some(ref lbl) = q.label
+        && !lbl.trim().is_empty()
+    {
+        qb.push("AND EXISTS (SELECT 1 FROM ticket_labels tl JOIN labels l ON l.id = tl.label_id WHERE tl.ticket_id = t.id AND lower(l.name) = ");
+        qb.push_bind(lbl.trim().to_ascii_lowercase());
+        qb.push(") ");
+    }
+    qb.push(concat!(
+        "ORDER BY COALESCE(t.wave_index, 999999) ASC, ",
+        "CASE t.priority WHEN 'urgent' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, ",
+        "(SELECT COUNT(*) FROM ticket_links dl WHERE dl.source_ticket_id = t.id AND dl.kind = 'blocks') DESC, ",
+        "t.number ASC LIMIT "
+    ));
+    qb.push_bind(q.limit.clamp(1, 500));
+
+    let rows: Vec<TicketRow> = qb.build_query_as().fetch_all(&state.pool).await?;
+    let mut visible = Vec::with_capacity(rows.len());
+    for r in rows {
+        if principal.can_view_ticket(&state.pool, &r).await {
+            visible.push(r);
+        }
+    }
+    let summaries = hydrate_summaries(&state, visible).await?;
+    let mut out = Vec::with_capacity(summaries.len());
+    for s in summaries {
+        let unblock_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ticket_links tl JOIN tickets tt ON tt.id = tl.target_ticket_id JOIN workflow_states tws ON tws.id = tt.state_id WHERE tl.source_ticket_id = ? AND tl.kind = 'blocks' AND tt.archived_at IS NULL AND tws.category NOT IN ('completed', 'canceled')",
+        )
+        .bind(&s.ticket.id)
+        .fetch_one(&state.pool)
+        .await?;
+        out.push(json!({
+            "ticket": s,
+            "unblocks_count": unblock_count,
+        }));
+    }
+    Ok(Json(out))
+}
+
+#[derive(sqlx::FromRow)]
+struct BlockerRow {
+    #[sqlx(flatten)]
+    ticket: TicketRow,
+    state_category: String,
+}
+
+pub async fn blocked_tickets(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Query(q): Query<FrontierQuery>,
+) -> ApiResult<Json<Vec<Value>>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let project = resolve_project(&state, &key).await?;
+    principal.require_project_read(&project.key)?;
+
+    let plan_filter_id = if let Some(ref p) = q.plan
+        && !p.trim().is_empty()
+    {
+        let plan_ticket = crate::server::plans::resolve_plan_ticket(&state, p).await?;
+        if !principal.can_view_ticket(&state.pool, &plan_ticket).await {
+            return Err(ApiError::Forbidden("ticket is restricted".into()));
+        }
+        Some(plan_ticket.id)
+    } else {
+        None
+    };
+
+    let mut qb: QueryBuilder<'_, sqlx::Sqlite> = QueryBuilder::new(concat!(
+        "SELECT t.* FROM tickets t ",
+        "JOIN workflow_states ws ON ws.id = t.state_id ",
+        "WHERE t.project_id = "
+    ));
+    qb.push_bind(project.id.clone());
+    qb.push(" AND t.archived_at IS NULL AND ws.category NOT IN ('completed', 'canceled') ");
+    qb.push(concat!(
+        "AND EXISTS (",
+        "SELECT 1 FROM ticket_links tl ",
+        "JOIN tickets bt ON bt.id = tl.source_ticket_id ",
+        "JOIN workflow_states bws ON bws.id = bt.state_id ",
+        "WHERE tl.target_ticket_id = t.id AND tl.kind = 'blocks' ",
+        "AND bt.archived_at IS NULL AND bws.category NOT IN ('completed', 'canceled')",
+        ") "
+    ));
+    if let Some(pid) = plan_filter_id {
+        qb.push("AND t.plan_id = ");
+        qb.push_bind(pid);
+        qb.push(" ");
+    }
+    qb.push("ORDER BY COALESCE(t.wave_index, 999999) ASC, t.number ASC LIMIT ");
+    qb.push_bind(q.limit.clamp(1, 500));
+
+    let rows: Vec<TicketRow> = qb.build_query_as().fetch_all(&state.pool).await?;
+    let mut visible = Vec::with_capacity(rows.len());
+    for r in rows {
+        if principal.can_view_ticket(&state.pool, &r).await {
+            visible.push(r);
+        }
+    }
+    let summaries = hydrate_summaries(&state, visible).await?;
+    let mut out = Vec::with_capacity(summaries.len());
+    for s in summaries {
+        let blockers: Vec<BlockerRow> = sqlx::query_as(concat!(
+            "SELECT bt.*, bws.category AS state_category ",
+            "FROM ticket_links tl ",
+            "JOIN tickets bt ON bt.id = tl.source_ticket_id ",
+            "JOIN workflow_states bws ON bws.id = bt.state_id ",
+            "WHERE tl.target_ticket_id = ? AND tl.kind = 'blocks' ",
+            "AND bt.archived_at IS NULL AND bws.category NOT IN ('completed', 'canceled') ",
+            "ORDER BY bt.number ASC"
+        ))
+        .bind(&s.ticket.id)
+        .fetch_all(&state.pool)
+        .await?;
+        let mut blocker_views: Vec<Value> = Vec::with_capacity(blockers.len());
+        for b in blockers {
+            if principal.perm_for_project(&b.ticket.project_key).read
+                && principal.can_view_ticket(&state.pool, &b.ticket).await
+            {
+                blocker_views.push(json!({
+                    "key": b.ticket.key_text,
+                    "title": b.ticket.title,
+                    "state_category": b.state_category,
+                }));
+            }
+        }
+        out.push(json!({
+            "ticket": s,
+            "blockers": blocker_views,
+        }));
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+pub struct ClaimTicketBody {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default = "default_claim_ttl")]
+    pub ttl_seconds: i64,
+}
+
+fn default_claim_ttl() -> i64 {
+    1800
+}
+
+pub async fn claim_ticket(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<ClaimTicketBody>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let ticket = resolve_ticket(&state, &key).await?;
+    principal.require_project_write(&ticket.project_key)?;
+    if !principal.can_view_ticket(&state.pool, &ticket).await {
+        return Err(ApiError::Forbidden("ticket is restricted".into()));
+    }
+    let project = resolve_project(&state, &ticket.project_id).await?;
+    require_bound_repo(&project)?;
+
+    if ticket.archived_at.is_some() {
+        return Err(ApiError::Conflict(format!(
+            "cannot claim archived ticket {}",
+            ticket.key_text
+        )));
+    }
+    let current_ws: Option<WorkflowState> =
+        sqlx::query_as("SELECT * FROM workflow_states WHERE id = ?")
+            .bind(&ticket.state_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    if let Some(ref ws) = current_ws
+        && matches!(ws.category.as_str(), "completed" | "canceled")
+    {
+        return Err(ApiError::Conflict(format!(
+            "cannot claim {} ticket {}",
+            ws.category, ticket.key_text
+        )));
+    }
+
+    let ttl = body.ttl_seconds.clamp(60, 86_400);
+    let now_dt = chrono::Utc::now();
+    let now = now_dt.to_rfc3339();
+    let expires = (now_dt + chrono::Duration::seconds(ttl)).to_rfc3339();
+    let agent_id = body
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let branch = body
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let updated = sqlx::query(concat!(
+        "UPDATE tickets SET claimed_by = ?, claim_agent_id = ?, ",
+        "claim_branch = CASE WHEN claim_expires_at IS NOT NULL AND claim_expires_at > ? THEN COALESCE(?, claim_branch) ELSE ? END, ",
+        "claimed_at = ?, claim_expires_at = ?, assignee = COALESCE(assignee, ?), updated_at = ? ",
+        "WHERE id = ? AND (claim_expires_at IS NULL OR claim_expires_at <= ? ",
+        "OR (claimed_by = ? AND COALESCE(claim_agent_id, '') = COALESCE(?, '')))"
+    ))
+    .bind(&principal.sub)
+    .bind(&agent_id)
+    .bind(&now)
+    .bind(&branch)
+    .bind(&branch)
+    .bind(&now)
+    .bind(&expires)
+    .bind(&principal.sub)
+    .bind(&now)
+    .bind(&ticket.id)
+    .bind(&now)
+    .bind(&principal.sub)
+    .bind(&agent_id)
+    .execute(&state.pool)
+    .await?
+    .rows_affected();
+
+    if updated == 0 {
+        let current = resolve_ticket(&state, &ticket.id).await?;
+        return Err(ApiError::Conflict(format!(
+            "ticket {} is already claimed by {}{} until {}",
+            current.key_text,
+            current.claimed_by.as_deref().unwrap_or("unknown"),
+            current
+                .claim_agent_id
+                .as_deref()
+                .map(|a| format!(" ({a})"))
+                .unwrap_or_default(),
+            current.claim_expires_at.as_deref().unwrap_or("unknown"),
+        )));
+    }
+
+    // Move unstarted/backlog ticket to first started state.
+    if current_ws
+        .as_ref()
+        .is_some_and(|ws| matches!(ws.category.as_str(), "triage" | "backlog" | "unstarted"))
+        && let Some(started_ws) = sqlx::query_as::<_, WorkflowState>(
+            "SELECT * FROM workflow_states WHERE project_id = ? AND category = 'started' ORDER BY position ASC LIMIT 1",
+        )
+        .bind(&ticket.project_id)
+        .fetch_optional(&state.pool)
+        .await?
+    {
+        let _ = sqlx::query("UPDATE tickets SET state_id = ?, updated_at = ? WHERE id = ?")
+            .bind(&started_ws.id)
+            .bind(&now)
+            .bind(&ticket.id)
+            .execute(&state.pool)
+            .await;
+        record_state_transition(
+            &state.pool,
+            &ticket.id,
+            &ticket.project_id,
+            current_ws.as_ref(),
+            &started_ws,
+            &principal.sub,
+        )
+        .await;
+    }
+
+    if let Some(ref br) = branch {
+        let _ = upsert_dev_link(
+            &state,
+            &ticket,
+            &project.git_provider,
+            "branch",
+            br,
+            project.repo_binding.as_deref().unwrap_or(""),
+            br,
+            "",
+            "open",
+            &json!({ "agent_id": agent_id }),
+        )
+        .await;
+    }
+
+    let fresh = resolve_ticket(&state, &ticket.id).await?;
+    let summary = hydrate_summaries(&state, vec![fresh.clone()])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| ApiError::NotFound("ticket not found".into()))?;
+    state
+        .record_activity(
+            &ticket.project_id,
+            Some(&ticket.id),
+            &principal.sub,
+            "ticket.claimed",
+            json!({ "agent_id": agent_id, "branch": branch, "expires_at": expires }),
+        )
+        .await;
+    state.emit_and_dispatch(
+        "ticket.claimed",
+        Some(ticket.project_id),
+        Some(ticket.project_key),
+        Some(ticket.key_text),
+        &principal.sub,
+        json!({ "ticket": summary }),
+    );
+    Ok(Json(json!({ "ticket": summary })))
+}
+
+#[derive(Deserialize)]
+pub struct HeartbeatBody {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default = "default_claim_ttl")]
+    pub ttl_seconds: i64,
+}
+
+pub async fn heartbeat_ticket(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<HeartbeatBody>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let ticket = resolve_ticket(&state, &key).await?;
+    principal.require_project_write(&ticket.project_key)?;
+    if !principal.can_view_ticket(&state.pool, &ticket).await {
+        return Err(ApiError::Forbidden("ticket is restricted".into()));
+    }
+
+    let ttl = body.ttl_seconds.clamp(60, 86_400);
+    let now_dt = chrono::Utc::now();
+    let now = now_dt.to_rfc3339();
+    let expires = (now_dt + chrono::Duration::seconds(ttl)).to_rfc3339();
+    let agent_id = body
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let updated = sqlx::query(concat!(
+        "UPDATE tickets SET claim_expires_at = ?, updated_at = ? ",
+        "WHERE id = ? AND claim_expires_at IS NOT NULL AND claim_expires_at > ? ",
+        "AND claimed_by = ? AND COALESCE(claim_agent_id, '') = COALESCE(?, '')"
+    ))
+    .bind(&expires)
+    .bind(&now)
+    .bind(&ticket.id)
+    .bind(&now)
+    .bind(&principal.sub)
+    .bind(&agent_id)
+    .execute(&state.pool)
+    .await?
+    .rows_affected();
+
+    if updated == 0 {
+        return Err(ApiError::Conflict(format!(
+            "cannot extend lease on {}: you do not hold an active claim",
+            ticket.key_text
+        )));
+    }
+    Ok(Json(json!({
+        "key": ticket.key_text,
+        "claimed_by": principal.sub,
+        "claim_agent_id": agent_id,
+        "claim_expires_at": expires,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ReleaseTicketBody {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+pub async fn release_ticket(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<ReleaseTicketBody>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let ticket = resolve_ticket(&state, &key).await?;
+    principal.require_project_write(&ticket.project_key)?;
+    if !principal.can_view_ticket(&state.pool, &ticket).await {
+        return Err(ApiError::Forbidden("ticket is restricted".into()));
+    }
+
+    let now = now_iso();
+    let agent_id = body
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let updated = if body.force {
+        if principal.admin {
+            sqlx::query(
+                "UPDATE tickets SET claimed_by = NULL, claim_agent_id = NULL, claim_branch = NULL, claimed_at = NULL, claim_expires_at = NULL, updated_at = ? WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(&ticket.id)
+            .execute(&state.pool)
+            .await?
+            .rows_affected()
+        } else {
+            let active_other_user = ticket
+                .claim_expires_at
+                .as_deref()
+                .is_some_and(|exp| exp > now.as_str())
+                && ticket
+                    .claimed_by
+                    .as_deref()
+                    .is_some_and(|owner| owner != principal.sub);
+            if active_other_user {
+                return Err(ApiError::Forbidden(
+                    "only administrators can force-release another user's active claim".into(),
+                ));
+            }
+            let rows = sqlx::query(concat!(
+                "UPDATE tickets SET claimed_by = NULL, claim_agent_id = NULL, claim_branch = NULL, claimed_at = NULL, claim_expires_at = NULL, updated_at = ? ",
+                "WHERE id = ? AND (claim_expires_at IS NULL OR claim_expires_at <= ? OR claimed_by = ?)"
+            ))
+            .bind(&now)
+            .bind(&ticket.id)
+            .bind(&now)
+            .bind(&principal.sub)
+            .execute(&state.pool)
+            .await?
+            .rows_affected();
+            if rows == 0 {
+                return Err(ApiError::Forbidden(
+                    "only administrators can force-release another user's active claim".into(),
+                ));
+            }
+            rows
+        }
+    } else {
+        sqlx::query(concat!(
+            "UPDATE tickets SET claimed_by = NULL, claim_agent_id = NULL, claim_branch = NULL, claimed_at = NULL, claim_expires_at = NULL, updated_at = ? ",
+            "WHERE id = ? AND (claim_expires_at IS NULL OR claim_expires_at <= ? ",
+            "OR (claimed_by = ? AND COALESCE(claim_agent_id, '') = COALESCE(?, '')))"
+        ))
+        .bind(&now)
+        .bind(&ticket.id)
+        .bind(&now)
+        .bind(&principal.sub)
+        .bind(&agent_id)
+        .execute(&state.pool)
+        .await?
+        .rows_affected()
+    };
+
+    if updated == 0 {
+        return Err(ApiError::Conflict(format!(
+            "cannot release {}: held by another agent (pass force=true to override)",
+            ticket.key_text
+        )));
+    }
+
+    state
+        .record_activity(
+            &ticket.project_id,
+            Some(&ticket.id),
+            &principal.sub,
+            "ticket.released",
+            json!({ "force": body.force }),
+        )
+        .await;
+    state.emit_and_dispatch(
+        "ticket.released",
+        Some(ticket.project_id),
+        Some(ticket.project_key),
+        Some(ticket.key_text.clone()),
+        &principal.sub,
+        json!({ "key": ticket.key_text }),
+    );
+    Ok(Json(json!({ "key": ticket.key_text, "released": true })))
+}
+
+#[derive(Deserialize)]
+pub struct CloseTicketBody {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+pub async fn close_ticket(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<CloseTicketBody>,
+) -> ApiResult<Json<Value>> {
+    let principal = state.authenticate(&headers, Some(peer)).await?;
+    let ticket = resolve_ticket(&state, &key).await?;
+    principal.require_project_write(&ticket.project_key)?;
+    if !principal.can_view_ticket(&state.pool, &ticket).await {
+        return Err(ApiError::Forbidden("ticket is restricted".into()));
+    }
+    let project = resolve_project(&state, &ticket.project_id).await?;
+    require_bound_repo(&project)?;
+
+    if project.require_checks_on_close != 0 && !body.force {
+        crate::server::checks::ensure_required_checks_passed(&state.pool, &ticket.id).await?;
+    }
+
+    let done_ws: WorkflowState = sqlx::query_as(
+        "SELECT * FROM workflow_states WHERE project_id = ? AND category = 'completed' ORDER BY position ASC LIMIT 1",
+    )
+    .bind(&ticket.project_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::BadRequest("project has no completed workflow state".into()))?;
+    let prev_ws: Option<WorkflowState> =
+        sqlx::query_as("SELECT * FROM workflow_states WHERE id = ?")
+            .bind(&ticket.state_id)
+            .fetch_optional(&state.pool)
+            .await?;
+
+    let now = now_iso();
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let resolution = body
+        .resolution
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| Some("done".into()));
+
+    sqlx::query(concat!(
+        "UPDATE tickets SET state_id = ?, close_reason = COALESCE(?, close_reason), resolution = ?, ",
+        "completed_at = COALESCE(completed_at, ?), claimed_by = NULL, claim_agent_id = NULL, ",
+        "claim_branch = NULL, claimed_at = NULL, claim_expires_at = NULL, updated_at = ? WHERE id = ?"
+    ))
+    .bind(&done_ws.id)
+    .bind(&reason)
+    .bind(&resolution)
+    .bind(&now)
+    .bind(&now)
+    .bind(&ticket.id)
+    .execute(&state.pool)
+    .await?;
+
+    if prev_ws.as_ref().map(|w| w.id.as_str()) != Some(done_ws.id.as_str()) {
+        record_state_transition(
+            &state.pool,
+            &ticket.id,
+            &ticket.project_id,
+            prev_ws.as_ref(),
+            &done_ws,
+            &principal.sub,
+        )
+        .await;
+    }
+
+    // Find downstream tickets that this ticket blocked and that are now unblocked and ready.
+    let raw_unlocked: Vec<TicketRow> = sqlx::query_as(concat!(
+        "SELECT tt.* FROM ticket_links tl ",
+        "JOIN tickets tt ON tt.id = tl.target_ticket_id ",
+        "JOIN workflow_states tws ON tws.id = tt.state_id ",
+        "WHERE tl.source_ticket_id = ? AND tl.kind = 'blocks' ",
+        "AND tt.archived_at IS NULL AND tt.kind NOT IN ('plan', 'epic') ",
+        "AND tws.category IN ('backlog', 'unstarted') ",
+        "AND (tt.claim_expires_at IS NULL OR tt.claim_expires_at <= ?) ",
+        "AND NOT EXISTS (",
+        "SELECT 1 FROM ticket_links tl2 ",
+        "JOIN tickets bt ON bt.id = tl2.source_ticket_id ",
+        "JOIN workflow_states bws ON bws.id = bt.state_id ",
+        "WHERE tl2.target_ticket_id = tt.id AND tl2.kind = 'blocks' ",
+        "AND bt.archived_at IS NULL AND bws.category NOT IN ('completed', 'canceled')",
+        ") ORDER BY COALESCE(tt.wave_index, 999999) ASC, tt.number ASC"
+    ))
+    .bind(&ticket.id)
+    .bind(&now)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut unlocked_rows = Vec::with_capacity(raw_unlocked.len());
+    for r in raw_unlocked {
+        if principal.perm_for_project(&r.project_key).read
+            && principal.can_view_ticket(&state.pool, &r).await
+        {
+            unlocked_rows.push(r);
+        }
+    }
+    let unlocked_ready = hydrate_summaries(&state, unlocked_rows).await?;
+
+    if project.storage_mode == "git" && crate::domain::git_store::project_has_bound_repo(&project) {
+        let _ = crate::domain::git_store::commit_and_push_project_snapshot(
+            &state.pool,
+            &state.config.storage.local_dir,
+            &state.config.integrations,
+            &project,
+            &principal.sub,
+            &format!("desk: close {}", ticket.key_text),
+        )
+        .await;
+    }
+
+    let fresh = resolve_ticket(&state, &ticket.id).await?;
+    let summary = hydrate_summaries(&state, vec![fresh])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| ApiError::NotFound("ticket not found".into()))?;
+    let unlocked_keys: Vec<String> = unlocked_ready
+        .iter()
+        .map(|s| s.ticket.key_text.clone())
+        .collect();
+    state
+        .record_activity(
+            &ticket.project_id,
+            Some(&ticket.id),
+            &principal.sub,
+            "ticket.closed",
+            json!({ "reason": reason, "unlocked_ready": unlocked_keys }),
+        )
+        .await;
+    state.emit_and_dispatch(
+        "ticket.closed",
+        Some(ticket.project_id),
+        Some(ticket.project_key),
+        Some(ticket.key_text),
+        &principal.sub,
+        json!({ "ticket": summary, "unlocked_ready": unlocked_keys }),
+    );
+    Ok(Json(json!({
+        "ticket": summary,
+        "unlocked_ready": unlocked_ready,
+    })))
 }

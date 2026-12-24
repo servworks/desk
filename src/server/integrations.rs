@@ -403,6 +403,10 @@ pub async fn webhook_cast(
             "running"
         });
     let run_url = payload.get("url").and_then(Value::as_str).unwrap_or("");
+    let attr = payload
+        .get("attr")
+        .or_else(|| payload.pointer("/run/attr"))
+        .and_then(Value::as_str);
 
     let mut matched_tickets: Vec<TicketRow> = Vec::new();
     if !sha.is_empty() {
@@ -526,10 +530,16 @@ pub async fn webhook_cast(
         }
     }
 
+    let updated_checks = crate::server::checks::update_cast_checks_for_repo(
+        &state, repo, attr, status, &run_id, run_url,
+    )
+    .await;
+
     Ok(Json(json!({
         "ok": true,
         "linked_count": matched_tickets.len(),
         "created_incident": created_incident,
+        "updated_checks": updated_checks,
     })))
 }
 

@@ -114,13 +114,34 @@ impl ApiClient {
         filename: &str,
         bytes: Vec<u8>,
     ) -> Result<Value> {
+        self.api_upload_file_with_fields(segments, filename, bytes, &[])
+            .await
+    }
+
+    pub async fn api_upload_file_with_fields(
+        &self,
+        segments: &[&str],
+        filename: &str,
+        bytes: Vec<u8>,
+        fields: &[(&str, &str)],
+    ) -> Result<Value> {
         let url = self.build_url(segments, &[])?;
         let boundary = format!("desk-boundary-{}", uuid::Uuid::new_v4().simple());
         let safe_name = filename.replace(['"', '\r', '\n'], "_");
-        let mut body = Vec::with_capacity(bytes.len() + 256);
+        let content_type = guess_content_type(&safe_name);
+        let mut body = Vec::with_capacity(bytes.len() + 256 + fields.len() * 64);
+        for (name, value) in fields {
+            let safe_field = name.replace(['"', '\r', '\n'], "_");
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{safe_field}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
         body.extend_from_slice(
             format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
             )
             .as_bytes(),
         );
@@ -168,6 +189,25 @@ impl ApiClient {
 
     fn build_url(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Url> {
         build_api_url(&self.inner.base_url, segments, query)
+    }
+}
+
+fn guess_content_type(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "md" | "markdown" => "text/markdown; charset=utf-8",
+        "json" => "application/json",
+        "toml" | "txt" | "log" | "diff" | "patch" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
     }
 }
 

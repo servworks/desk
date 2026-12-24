@@ -19,6 +19,7 @@ pub enum SortField {
     Due,
     Rank,
     Number,
+    Wave,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,6 +252,7 @@ impl Parser {
                     "due" => SortField::Due,
                     "rank" => SortField::Rank,
                     "number" => SortField::Number,
+                    "wave" => SortField::Wave,
                     other => bail!("unknown sort field {other:?}"),
                 };
                 self.sort.push(SortSpec { field, desc });
@@ -713,6 +715,72 @@ fn push_predicate_sql<'a>(
             qb.push_bind(target);
             qb.push(")");
         }
+        "plan" => {
+            if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("empty") {
+                qb.push("t.plan_id IS NULL");
+            } else {
+                qb.push("(EXISTS (SELECT 1 FROM tickets pl WHERE pl.id = t.plan_id AND (upper(pl.key_text) = ");
+                qb.push_bind(value.to_ascii_uppercase());
+                qb.push(" OR lower(COALESCE(pl.plan_slug, '')) = ");
+                qb.push_bind(value.to_ascii_lowercase());
+                qb.push(" OR pl.id = ");
+                qb.push_bind(value.to_owned());
+                qb.push(")) OR (t.kind = 'plan' AND (upper(t.key_text) = ");
+                qb.push_bind(value.to_ascii_uppercase());
+                qb.push(" OR lower(COALESCE(t.plan_slug, '')) = ");
+                qb.push_bind(value.to_ascii_lowercase());
+                qb.push(")))");
+            }
+        }
+        "wave" => {
+            let num: i64 = value
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid wave number {value:?}"))?;
+            qb.push("t.wave_index IS NOT NULL AND t.wave_index ");
+            qb.push(sql_cmp(op));
+            qb.push(" ");
+            qb.push_bind(num);
+        }
+        "claimed-by" | "claimed_by" => {
+            let now = Utc::now().to_rfc3339();
+            if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("empty") {
+                qb.push("(t.claim_expires_at IS NULL OR t.claim_expires_at <= ");
+                qb.push_bind(now);
+                qb.push(")");
+            } else {
+                let target = if value == "@me" {
+                    me.to_owned()
+                } else {
+                    value.to_owned()
+                };
+                qb.push("(t.claim_expires_at IS NOT NULL AND t.claim_expires_at > ");
+                qb.push_bind(now);
+                qb.push(" AND (t.claimed_by = ");
+                qb.push_bind(target.clone());
+                qb.push(" OR lower(COALESCE(t.claim_agent_id, '')) = ");
+                qb.push_bind(target.to_ascii_lowercase());
+                qb.push("))");
+            }
+        }
+        "is" => {
+            let now = Utc::now().to_rfc3339();
+            match value.to_ascii_lowercase().as_str() {
+                "claimed" => {
+                    qb.push("(t.claim_expires_at IS NOT NULL AND t.claim_expires_at > ");
+                    qb.push_bind(now);
+                    qb.push(")");
+                }
+                "blocked" => {
+                    qb.push("(ws.category NOT IN ('completed', 'canceled') AND EXISTS (SELECT 1 FROM ticket_links tl JOIN tickets bt ON bt.id = tl.source_ticket_id JOIN workflow_states bws ON bws.id = bt.state_id WHERE tl.target_ticket_id = t.id AND tl.kind = 'blocks' AND bt.archived_at IS NULL AND bws.category NOT IN ('completed', 'canceled')))");
+                }
+                "ready" => {
+                    qb.push("(ws.category IN ('backlog', 'unstarted') AND t.kind NOT IN ('plan', 'epic') AND (t.claim_expires_at IS NULL OR t.claim_expires_at <= ");
+                    qb.push_bind(now);
+                    qb.push(") AND NOT EXISTS (SELECT 1 FROM ticket_links tl JOIN tickets bt ON bt.id = tl.source_ticket_id JOIN workflow_states bws ON bws.id = bt.state_id WHERE tl.target_ticket_id = t.id AND tl.kind = 'blocks' AND bt.archived_at IS NULL AND bws.category NOT IN ('completed', 'canceled')))");
+                }
+                other => bail!("unknown is:{other} predicate"),
+            }
+        }
         other if other.starts_with("cf.") => {
             let slug = other.trim_start_matches("cf.").to_owned();
             if *op == CmpOp::Eq {
@@ -781,6 +849,10 @@ pub fn push_sort_sql(qb: &mut QueryBuilder<'_, Sqlite>, sorts: &[SortSpec]) {
                 qb.push("t.number ");
                 qb.push(dir);
             }
+            SortField::Wave => {
+                qb.push("COALESCE(t.wave_index, 999999) ");
+                qb.push(dir);
+            }
         }
     }
 }
@@ -804,5 +876,13 @@ mod tests {
     #[test]
     fn rejects_unterminated_quote() {
         assert!(parse_dql(r#"project:HIVE "unclosed"#).is_err());
+    }
+
+    #[test]
+    fn parses_plan_wave_and_frontier_predicates() {
+        let q = parse_dql("plan:DESK-1 wave<=2 is:ready -is:claimed sort:wave,priority").unwrap();
+        assert!(q.filter.is_some());
+        assert_eq!(q.sort.len(), 2);
+        assert_eq!(q.sort[0].field, SortField::Wave);
     }
 }

@@ -1,15 +1,39 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::client::http::ApiClient;
+use crate::client::{
+    config::{
+        derive_project_key_from_remote, derive_project_name_from_remote, detect_cwd_git_remote,
+        remotes_match, write_local_git_project,
+    },
+    http::ApiClient,
+};
 
 #[derive(Debug, Subcommand)]
 pub enum ProjectCommand {
+    /// Attach or create a Desk project for the current Git repo and write desk.project to .git/config
+    Init {
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        /// Ticket storage mode (`local` or `git`)
+        #[arg(long, default_value = "local")]
+        storage: String,
+        /// Git provider (`veco`, `github`, `gitlab`, `gitea`, `git`)
+        #[arg(long)]
+        provider: Option<String>,
+        /// Orphan Git ref when `--storage git` is enabled
+        #[arg(long, default_value = "refs/desk/state")]
+        git_ref: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// List projects
     #[command(alias = "list")]
     Ls {
@@ -46,6 +70,15 @@ pub enum ProjectCommand {
         /// Orphan Git ref when `--storage git` is enabled
         #[arg(long, default_value = "refs/desk/state")]
         git_ref: String,
+        /// Default retention period in days for non-pinned artifacts
+        #[arg(long, conflicts_with = "artifact_retention_forever")]
+        artifact_retention_days: Option<i64>,
+        /// Keep non-pinned artifacts forever (NULL retention)
+        #[arg(long, conflicts_with = "artifact_retention_days")]
+        artifact_retention_forever: bool,
+        /// Require all required verification checks to pass before closing tickets
+        #[arg(long)]
+        require_checks_on_close: Option<bool>,
     },
     /// Edit project settings
     #[command(aliases = ["set", "update"])]
@@ -73,6 +106,15 @@ pub enum ProjectCommand {
         git_ref: Option<String>,
         #[arg(long)]
         enforce_transitions: Option<bool>,
+        /// Default retention period in days for non-pinned artifacts
+        #[arg(long, conflicts_with = "artifact_retention_forever")]
+        artifact_retention_days: Option<i64>,
+        /// Keep non-pinned artifacts forever (NULL retention)
+        #[arg(long, conflicts_with = "artifact_retention_days")]
+        artifact_retention_forever: bool,
+        /// Require all required verification checks to pass before closing tickets
+        #[arg(long)]
+        require_checks_on_close: Option<bool>,
         #[arg(long)]
         archived: Option<bool>,
     },
@@ -418,6 +460,152 @@ pub enum ProjectIntakeCommand {
 
 pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: ProjectCommand) -> Result<()> {
     match cmd {
+        ProjectCommand::Init {
+            key,
+            name,
+            storage,
+            provider,
+            git_ref,
+            dry_run,
+        } => {
+            let remote = detect_cwd_git_remote().ok_or_else(|| {
+                anyhow::anyhow!("current directory is not a Git repository with an 'origin' remote")
+            })?;
+            let existing_list = api.api_json(Method::GET, &["projects"], &[], None).await?;
+            let matched = existing_list.as_array().and_then(|arr| {
+                arr.iter().find(|p| {
+                    remotes_match(&remote, p["repo_url"].as_str(), p["repo_binding"].as_str())
+                        || key.as_deref().is_some_and(|k| {
+                            p["key"]
+                                .as_str()
+                                .is_some_and(|pk| pk.eq_ignore_ascii_case(k.trim()))
+                        })
+                })
+            });
+
+            if let Some(proj) = matched {
+                let proj_key = proj["key"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("matched project missing key"))?
+                    .to_owned();
+                if !dry_run {
+                    write_local_git_project(&proj_key)?;
+                }
+                let out = json!({
+                    "action": "attached",
+                    "dry_run": dry_run,
+                    "project": proj,
+                    "remote": remote,
+                    "git_config_key": "desk.project",
+                    "git_config_value": proj_key,
+                });
+                return emit_output(global, &out, |fmt| {
+                    print_kv(
+                        &[
+                            (
+                                "Action",
+                                if dry_run {
+                                    "attach (dry-run)".to_owned()
+                                } else {
+                                    "attached".to_owned()
+                                },
+                            ),
+                            ("Key", proj_key.clone()),
+                            ("Name", proj["name"].as_str().unwrap_or("-").to_owned()),
+                            ("Remote", remote.clone()),
+                            ("Git Config", format!("desk.project = {proj_key}")),
+                        ],
+                        fmt,
+                    );
+                });
+            }
+
+            let target_key = key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_uppercase)
+                .unwrap_or_else(|| derive_project_key_from_remote(&remote));
+            let target_name = name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| derive_project_name_from_remote(&remote));
+
+            if dry_run {
+                let out = json!({
+                    "action": "create",
+                    "dry_run": true,
+                    "key": target_key,
+                    "name": target_name,
+                    "remote": remote,
+                    "storage_mode": storage,
+                    "git_provider": provider,
+                    "git_ref": git_ref,
+                });
+                return emit_output(global, &out, |fmt| {
+                    print_kv(
+                        &[
+                            ("Action", "create (dry-run)".to_owned()),
+                            ("Key", target_key),
+                            ("Name", target_name),
+                            ("Remote", remote),
+                            ("Storage", storage),
+                        ],
+                        fmt,
+                    );
+                });
+            }
+
+            let created = api
+                .api_json(
+                    Method::POST,
+                    &["projects"],
+                    &[],
+                    Some(json!({
+                        "key": target_key,
+                        "name": target_name,
+                        "git_provider": provider,
+                        "repo_url": remote,
+                        "storage_mode": storage,
+                        "git_ref": git_ref,
+                    })),
+                )
+                .await?;
+            let created_key = created["key"].as_str().unwrap_or(&target_key).to_owned();
+            write_local_git_project(&created_key)?;
+            let out = json!({
+                "action": "created",
+                "dry_run": false,
+                "project": created,
+                "remote": remote,
+                "git_config_key": "desk.project",
+                "git_config_value": created_key,
+            });
+            emit_output(global, &out, |fmt| {
+                print_kv(
+                    &[
+                        ("Action", "created".to_owned()),
+                        ("Key", created_key.clone()),
+                        (
+                            "Name",
+                            out["project"]["name"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                        ("Remote", remote),
+                        (
+                            "Storage",
+                            out["project"]["storage_mode"]
+                                .as_str()
+                                .unwrap_or("local")
+                                .to_owned(),
+                        ),
+                        ("Git Config", format!("desk.project = {created_key}")),
+                    ],
+                    fmt,
+                );
+            })
+        }
         ProjectCommand::Ls { include_archived } => {
             let q = if include_archived {
                 vec![("include_archived", "true")]
@@ -462,6 +650,21 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: ProjectCommand) -> R
                         ),
                         ("Repo", p["repo_binding"].as_str().unwrap_or("-").to_owned()),
                         (
+                            "Artifact Retention",
+                            p["artifact_retention_days"]
+                                .as_i64()
+                                .map(|d| format!("{d}d"))
+                                .unwrap_or_else(|| "forever".into()),
+                        ),
+                        (
+                            "Checks Gate",
+                            if p["require_checks_on_close"].as_i64().unwrap_or(1) != 0 {
+                                "required".into()
+                            } else {
+                                "optional".into()
+                            },
+                        ),
+                        (
                             "States",
                             val["states"]
                                 .as_array()
@@ -499,32 +702,43 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: ProjectCommand) -> R
             git_account_id,
             storage,
             git_ref,
+            artifact_retention_days,
+            artifact_retention_forever,
+            require_checks_on_close,
         } => {
+            if let Some(d) = artifact_retention_days
+                && d < 1
+            {
+                bail!("--artifact-retention-days must be >= 1");
+            }
             let (repo_binding, repo_url) = if repo.contains("://") || repo.starts_with("git@") {
                 (Value::Null, json!(repo))
             } else {
                 (json!(repo), Value::Null)
             };
+            let mut body = serde_json::Map::new();
+            body.insert("key".into(), json!(key));
+            body.insert("name".into(), json!(name));
+            body.insert("description".into(), json!(description));
+            body.insert("icon".into(), json!(icon));
+            body.insert("color".into(), json!(color));
+            body.insert("visibility".into(), json!(visibility));
+            body.insert("git_provider".into(), json!(provider));
+            body.insert("git_account_id".into(), json!(git_account_id));
+            body.insert("repo_binding".into(), repo_binding);
+            body.insert("repo_url".into(), repo_url);
+            body.insert("storage_mode".into(), json!(storage));
+            body.insert("git_ref".into(), json!(git_ref));
+            if artifact_retention_forever {
+                body.insert("artifact_retention_days".into(), Value::Null);
+            } else if let Some(days) = artifact_retention_days {
+                body.insert("artifact_retention_days".into(), json!(days));
+            }
+            if let Some(req) = require_checks_on_close {
+                body.insert("require_checks_on_close".into(), json!(req));
+            }
             let val = api
-                .api_json(
-                    Method::POST,
-                    &["projects"],
-                    &[],
-                    Some(json!({
-                        "key": key,
-                        "name": name,
-                        "description": description,
-                        "icon": icon,
-                        "color": color,
-                        "visibility": visibility,
-                        "git_provider": provider,
-                        "git_account_id": git_account_id,
-                        "repo_binding": repo_binding,
-                        "repo_url": repo_url,
-                        "storage_mode": storage,
-                        "git_ref": git_ref,
-                    })),
-                )
+                .api_json(Method::POST, &["projects"], &[], Some(Value::Object(body)))
                 .await?;
             emit_output(global, &val, |fmt| {
                 print_kv(
@@ -558,8 +772,16 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: ProjectCommand) -> R
             storage,
             git_ref,
             enforce_transitions,
+            artifact_retention_days,
+            artifact_retention_forever,
+            require_checks_on_close,
             archived,
         } => {
+            if let Some(d) = artifact_retention_days
+                && d < 1
+            {
+                bail!("--artifact-retention-days must be >= 1");
+            }
             let mut body = serde_json::Map::new();
             if let Some(v) = name {
                 body.insert("name".into(), json!(v));
@@ -600,6 +822,14 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: ProjectCommand) -> R
             }
             if let Some(v) = enforce_transitions {
                 body.insert("enforce_transitions".into(), json!(v));
+            }
+            if artifact_retention_forever {
+                body.insert("artifact_retention_days".into(), Value::Null);
+            } else if let Some(days) = artifact_retention_days {
+                body.insert("artifact_retention_days".into(), json!(days));
+            }
+            if let Some(v) = require_checks_on_close {
+                body.insert("require_checks_on_close".into(), json!(v));
             }
             if let Some(v) = archived {
                 body.insert("archived".into(), json!(v));
